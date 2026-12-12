@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "frostz"
+version = "0.1.0"
+description = "Probability-summed template-fitting photometric redshifts with learnt rest-frame modes."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Calum Murray", email = "calumhrmurray@gmail.com" },
+]
+keywords = ["astronomy", "astrophysics", "cosmology", "photometric-redshifts", "sed-fitting", "spherex"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Astronomy",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+]
+
+[project.optional-dependencies]
+train = ["torch>=2.0"]
+plot = ["matplotlib>=3.7"]
+dev = ["pytest>=7.0", "matplotlib>=3.7"]
+all = ["torch>=2.0", "matplotlib>=3.7", "pytest>=7.0"]
+
+[project.scripts]
+frostz = "frostz.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/calumhrmurray/frostz"
+Repository = "https://github.com/calumhrmurray/frostz"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/frostz"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
