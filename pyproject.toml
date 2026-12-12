@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 authors = [
     { name = "Calum Murray", email = "calumhrmurray@gmail.com" },
 ]
-keywords = ["astronomy", "astrophysics", "cosmology", "photometric-redshifts", "sed-fitting", "spherex"]
+keywords = ["astronomy", "astrophysics", "cosmology", "photometric-redshifts", "sed-fitting", "spherex", "des", "euclid", "rubin"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",

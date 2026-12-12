@@ -4,44 +4,26 @@
 
 **Probability-summed template-fitting photometric redshifts with learnt rest-frame modes.**
 
-`frostz` is a physical template-fitting photometric redshift method developed for all-sky low-resolution spectrophotometry (SPHEREx, 102 channels from 0.75 to 5 µm) combined with broad-band optical photometry (Legacy Surveys *griz*).
+`frostz` is a general, physical template-fitting photometric redshift method designed for both **broad-band imaging surveys** (such as DES, Euclid, and Rubin/LSST) and **low-resolution spectrophotometry** (such as SPHEREx), as well as joint multi-survey datasets combining different instruments and aperture definitions.
 
-Standard template fitters like EAZY mix a handful of fixed templates *in flux space* to build one best-fitting spectrum at each trial redshift. `frostz` instead fits a large library of stellar-population synthesis templates one at a time, marginalises each galaxy's brightness and a low-rank set of learnt rest-frame spectral mismatch modes analytically, and **sums the templates in probability space** using learnt prior weights.
+At each trial redshift, `frostz` fits every template in a large stellar-population synthesis bank on its own, analytically integrates out each galaxy's brightness and a low-rank set of learnt rest-frame spectral mismatch modes, and **sums the templates in probability space** using learnt prior weights. A galaxy's redshift posterior is marginalised over which template it is, rather than tied to a single best-fitting spectrum.
 
-- **Lightweight core:** pure `numpy` + `scipy` for fitting, Woodbury marginalisation, posterior summaries, and residual-mode extraction.
-- **Optional PyTorch training:** `pip install frostz[train]` adds end-to-end gradient-descent training of template corrections, channel zero points, error floors, weights, and rest-frame modes.
-- **No black box:** every learnt component is an inspectable rest-frame spectrum, channel factor, or template weight; the output $P(z \mid f)$ is a genuine likelihood posterior with explicit failure flags.
+- **General across surveys:** works on any set of filter transmission curves — broad-band optical/NIR imaging, narrow-band or linear-variable-filter spectrophotometry, or multi-survey combinations with independent amplitude groups.
+- **Lightweight core:** pure `numpy` + `scipy` for fitting, exact Woodbury marginalisation, posterior summaries, and residual-mode extraction.
+- **Optional PyTorch training:** `pip install frostz[train]` adds end-to-end gradient-descent training of template corrections, channel zero points, error floors, template weights, and rest-frame modes.
+- **Inspectable physics:** every learnt component is a rest-frame spectrum, channel factor, or template weight; the output $P(z \mid f)$ is a genuine likelihood posterior with explicit failure flags.
 
 ![Synthetic quickstart demo](examples/quickstart_demo.png)
 
 ---
 
-## How `frostz` differs from EAZY
+## How `frostz` works: the model in six equations
 
-EAZY combines 12 fixed FSPS templates by solving for one non-negative *flux mixture* at each trial redshift:
-
-$$\mathrm{model}(z) = \sum_{i=1}^{12} \alpha_i\, m_i(z), \quad \alpha_i \ge 0 \qquad \longrightarrow \qquad P(z) \propto e^{-\chi^2_{\min}(z)/2} \times \mathrm{prior}.$$
-
-`frostz` sums **in probability** rather than in flux: a galaxy is *"probably template 677, possibly 253"*, not *"0.6 × template 4 + 0.3 × template 5"*.
-
-| | EAZY | `frostz` |
-|---|---|---|
-| **Templates** | 12 fixed FSPS templates | Large SPS bank (e.g. 1,000 CIGALE medoids) with smooth rest-frame corrections (Eq. 1) |
-| **How templates combine** | One best non-negative flux mix per $z$ | Every template fitted alone; likelihoods summed with learnt weights $w_k$ (Eq. 5) |
-| **Galaxy brightness $A$** | Best-fit amplitude | Analytically integrated out under a flat prior in $\ln A$ (Eq. 4) |
-| **External optical bands** | Same amplitude as main photometry | Independent free amplitude group, so only optical colours enter (no aperture/size bias) |
-| **Template error** | Fixed diagonal template error function | Learnt per-channel floor $s_j$ + low-rank learnt rest-frame modes $M_\ell(z)$ (Eq. 3) |
-| **What is calibrated** | Per-band zero points | Corrections, zero points, error floors, template weights, and modes jointly (Eq. 6) |
-
----
-
-## The model in six equations
-
-1. **Rest-frame template corrections** — each base stellar-population template $T_k^0(\lambda)$ is bent by a shared rest-frame correction $a_0(\lambda)$ and a member-specific correction $a_k(\lambda)$, represented on a smooth spline basis in $\ln\lambda$:
+1. **Rest-frame template corrections** — each base stellar-population template $T_k^0(\lambda)$ (e.g. a bank of 1,000 medoids drawn from a wide SPS library) is bent by a shared rest-frame correction $a_0(\lambda)$ and a member-specific correction $a_k(\lambda)$, represented on a smooth spline basis in $\ln\lambda$:
 
    $$T_k(\lambda) = T_k^0(\lambda)\,\exp\!\big[a_0(\lambda) + a_k(\lambda)\big] \tag{1}$$
 
-2. **Channel response and zero points** — each template is redshifted and integrated through channel $j$'s transmission curve $R_j(\lambda)$ with a per-channel multiplicative zero point $\mathrm{zp}_j$:
+2. **Channel response and zero points** — each template is redshifted and integrated through channel $j$'s photon-counting transmission curve $R_j(\lambda)$ with a per-channel multiplicative zero point $\mathrm{zp}_j$:
 
    $$m_{kj}(z) = \mathrm{zp}_j \int R_j(\lambda)\, T_k\!\left(\frac{\lambda}{1+z}\right) d\lambda \tag{2}$$
 
@@ -55,13 +37,13 @@ $$\mathrm{model}(z) = \sum_{i=1}^{12} \alpha_i\, m_i(z), \quad \alpha_i \ge 0 \q
 
    $$L_k(z) = \int d\ln A\; \mathcal{N}\!\big(f;\; A\,m_k(z),\; C(z)\big) \tag{4}$$
 
-   When supplementary broad-band photometry (such as Legacy *griz*) is included as a second channel group, it receives its own independent marginalised amplitude $A_{\mathrm{opt}}$, so only optical *colours* inform the redshift and PSF-vs-total aperture differences never introduce size-dependent bias.
+   When combining surveys with different aperture or PSF definitions (for example, point-source spectrophotometry paired with total-flux optical imaging), each photometric system can be placed in its own channel group with an independent marginalised amplitude $A_g$. Only the *colours* within the supplementary survey then enter the likelihood, preventing aperture-ratio or galaxy-size systematics from biasing the redshift.
 
 5. **Probability-space summation** — the marginal likelihood at redshift $z$ sums over all templates weighted by their learnt prior probabilities $w_k$:
 
    $$p(f \mid z) = \sum_{k=1}^{K} w_k\, L_k(z) \tag{5}$$
 
-   With a flat prior in $z$, the posterior is $P(z \mid f) \propto p(f \mid z)$, summarised by its median $z_{50}$ and central 68% interval $[z_{16}, z_{84}]$ after cubic-spline refinement in $\ln(1+z)$.
+   With a flat prior in $z$ (or any user-supplied redshift prior), the posterior is $P(z \mid f) \propto p(f \mid z)$, summarised by its median $z_{50}$ and central 68% interval $[z_{16}, z_{84}]$ after cubic-spline refinement in $\ln(1+z)$.
 
 6. **Joint spectroscopic learning** — on spectroscopic training galaxies, all learnt parameters are optimised together by maximising the conditional log-probability of the true redshift (plus a generative term keeping $T_k$ realistic spectra and smoothness priors on $a_0, a_k, M_\ell$):
 
@@ -69,19 +51,29 @@ $$\mathrm{model}(z) = \sum_{i=1}^{12} \alpha_i\, m_i(z), \quad \alpha_i \ge 0 \q
 
 ---
 
-## Why not a black-box neural network?
+## Why a learnt physical forward model?
 
-On the same SPHEREx + *griz* training set (573,740 DESI BGS galaxies in 10 sky cells), a dedicated 1-D convolutional neural network is only ~3–5% tighter overall, and `frostz` with 8 learnt modes matches it at the bright end ($r < 18$) while staying a physical forward model:
+`frostz` pairs the data-driven calibration of machine learning with the physical structure of SED modelling:
 
-1. **Out-of-distribution safety:** a neural network is bounded by its training redshift and colour distribution; `frostz` shifts physical SEDs through measured filter curves and extrapolates cleanly beyond the training range.
-2. **A genuine likelihood:** `frostz` produces a physical posterior $P(z \mid f)$ with explicit grid-edge failure flags, rather than a classifier histogram calibrated only on the training set.
-3. **Inspectable and extensible:** every learnt correction, zero point, weight, and mode can be plotted and physically interpreted; adding new bands (e.g. WISE W1/W2 or Euclid *YJH*) simply adds their filter curves.
+1. **Out-of-distribution safety:** purely empirical regressors are bounded by their training redshift and colour distribution; `frostz` shifts physical SEDs through measured filter curves and extrapolates cleanly beyond the training range.
+2. **A genuine likelihood:** `frostz` produces a physical posterior $P(z \mid f)$ with calibrated 68% intervals and explicit grid-edge failure flags, rather than a classifier histogram calibrated only on the training set.
+3. **Inspectable and extensible:** every learnt correction, zero point, weight, and rest-frame mode can be plotted and physically interpreted; adding new bands (e.g. optical *ugriz*, WISE W1/W2, or Euclid *YJH*) simply adds their filter curves.
 
-On held-out SPHEREx + Legacy Surveys galaxies ($0.05 < z < 0.6$, $r < 20.5$), each step of the `frostz` ladder plays a distinct physical role:
+---
 
-- **1,000 learnt templates + weights (Eqs. 1, 2, 5):** removes the low-$z$ template bias of EAZY ($|\mathrm{bias}| < 0.001$) and cuts faint-end outliers by more than half.
+## Applications and benchmarks
+
+### Initial application: SPHEREx + Legacy Surveys (LSx)
+
+`frostz` was first developed for all-sky galaxy redshifts combining 102 SPHEREx spectrophotometric channels (0.75–5 µm) with Legacy Surveys *griz* photometry (trained on 573,740 DESI BGS galaxies in 10 sky cells and evaluated on held-out sky). Each ingredient plays a distinct physical role across magnitude:
+
+- **Learnt template bank + weights (Eqs. 1, 2, 5):** removes systematic template bias across redshift ($|\mathrm{bias}| < 0.001$) and suppresses noise-driven outliers.
 - **8 learnt rest-frame modes (Eq. 3):** cuts bright-end scatter ($r < 18$) by ~20%, where photometry is template-limited rather than noise-limited.
 - **Optical *griz* colours with free amplitude (Eq. 4):** cuts faint-end scatter ($r \approx 20$) by ~25% and halves faint outliers without introducing galaxy-size bias, reaching $\sigma_{\mathrm{NMAD}} = 0.0069$ and $0.46\%$ outliers on held-out DESI galaxies (and $\sigma_{\mathrm{NMAD}} = 0.010$ on complete spectroscopic fields to $r = 20.6$).
+
+### Broad-band imaging surveys (DES Y6)
+
+A public broad-band *griz* benchmark on **DES Y6** is currently being run and will be added here alongside the SPHEREx + Legacy Surveys results.
 
 ---
 
@@ -105,7 +97,7 @@ pip install -e ".[all]"     # everything, including pytest
 
 ### 1-command synthetic demo
 
-Run a self-contained synthetic benchmark (48 SPHEREx-like channels + optical *griz*, 100% synthetic galaxies, takes ~2 seconds on a laptop CPU):
+Run a self-contained synthetic benchmark (48 spectrophotometric channels + optical *griz*, 100% synthetic galaxies, takes under a second on a laptop CPU):
 
 ```bash
 frostz demo --plot demo.png
