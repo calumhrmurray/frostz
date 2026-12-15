@@ -8,6 +8,8 @@ $$
 P(z \mid f) \propto \sum_{k} w_k\, p(f \mid z, k)
 $$
 
+where $z$ is the galaxy redshift, $f$ is the measured galaxy flux, $w_k$ are the template weights, and $k$ indexes the different templates.
+
 Since stellar population synthesis is difficult, part of `frostz` is learnt using spectroscopic redshifts. `frostz` learns:
 
 - **Zero-point corrections** and **error floors** per channel
