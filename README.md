@@ -1,17 +1,17 @@
-![frostz — probability-summed template-fitting photometric redshifts with learnt rest-frame modes](assets/frostz_banner.png)
+![frostz — probabilistic galaxy redshift estimation](assets/frostz_banner.png)
 
 # frostz
 
-`frostz` is a template fit for photometric redshifts. At each trial redshift it fits every template in a large stellar-population library to a galaxy one at a time, then **adds up their likelihoods**, each multiplied by a learnt weight. It never picks a single best template: the redshift is averaged over which template the galaxy is.
+`frostz` is a code for probabilistic galaxy redshift estimation. It relies on a template bank of 1,000 stellar-population templates, and the probability distribution for the redshift of a particular galaxy is calculated by summing the likelihoods of each of the templates.
 
-What `frostz` learns from spectroscopic redshifts is:
+Since stellar population synthesis is difficult, part of `frostz` is learnt using spectroscopic redshifts. `frostz` learns:
 
 - **Zero-point corrections** and **error floors** per channel
-- **Rest-frame corrections** for the templates
+- **Rest-frame corrections** for each of the templates
 - **A weight per template**
-- **Spectral shapes we don't care about for redshift estimation** (learnt rest-frame modes, integrated out analytically)
+- **Spectral shapes that we don't care about for redshift estimation**
 
-It learns these once from a spectroscopic training set and never fits them to an individual galaxy. The method works on any set of filter curves — broad-band imaging surveys (DES, Euclid, Rubin) as well as low-resolution spectrophotometry (SPHEREx), or both together.
+Each of these is learnt once using a spectroscopic training set, and we can then apply the model outside of the training set.
 
 ![Synthetic quickstart demo](examples/quickstart_demo.png)
 
@@ -21,13 +21,17 @@ It learns these once from a spectroscopic training set and never fits them to an
 
 ### 1. Templates and rest-frame corrections
 
-Start with a wide library of stellar-population synthesis spectra $T_k^0(\lambda)$ chosen without data (for example, 1,000 medoids drawn from CIGALE). Each template is corrected in its rest frame by a shared correction $a_0(\lambda)$ and its own smooth correction $a_k(\lambda)$:
+We start with a library of stellar-population templates $T_k^0(\lambda)$ generated with CIGALE. Each template is corrected in its rest frame by a shared correction $a_0(\lambda)$ and its own smooth correction $a_k(\lambda)$:
 
-$$T_k(\lambda) = T_k^0(\lambda)\,\exp\!\big[a_0(\lambda) + a_k(\lambda)\big] \tag{1}$$
+$$
+T_k(\lambda) = T_k^0(\lambda) \exp\left(a_0(\lambda) + a_k(\lambda)\right) \tag{1}
+$$
 
-Moved to redshift $z$ and passed through channel $j$'s response $R_j(\lambda)$ with a learnt zero point $\mathrm{zp}_j$, template $k$ predicts flux
+Moved to redshift $z$ and passed through channel $j$'s response $R_j(\lambda)$ with a learnt zero point $\mathrm{zp}_j$, template $k$ predicts flux:
 
-$$m_{kj}(z) = \mathrm{zp}_j \int R_j(\lambda)\, T_k\!\left(\frac{\lambda}{1+z}\right) d\lambda \tag{2}$$
+$$
+m_{kj}(z) = \mathrm{zp}_j \int R_j(\lambda)\, T_k\left(\frac{\lambda}{1+z}\right) d\lambda \tag{2}
+$$
 
 A correction multiplies the template at a rest wavelength, so as $z$ changes it slides across the channels. A zero point multiplies one channel, whatever galaxy or template is in it.
 
@@ -35,7 +39,9 @@ A correction multiplies the template at a rest wavelength, so as $z$ changes it 
 
 The covariance $C$ has two parts:
 
-$$C(z) = \mathrm{diag}\!\big(\sigma_j^2 + s_j^2 \tilde{f}_j^2\big) + S^2 \sum_{\ell=1}^{N_{\mathrm{mode}}} \sigma_\ell^2\, M_\ell(z)\, M_\ell(z)^T \tag{3}$$
+$$
+C(z) = \mathrm{diag}\left(\sigma_j^2 + s_j^2 \tilde{f}_j^2\right) + S^2 \sum_{\ell=1}^{N_{\mathrm{mode}}} \sigma_\ell^2\, M_\ell(z)\, M_\ell(z)^T \tag{3}
+$$
 
 - **First term (diagonal):** each channel's measured noise $\sigma_j^2$ plus a learnt fractional error floor $s_j$ times the galaxy's smoothed flux $\tilde{f}_j$. Without this floor, bright galaxies are over-fitted wherever real galaxies differ slightly from the templates.
 - **Second term (non-diagonal):** each mode $M_\ell$ is a whole rest-frame spectrum, and $M_\ell M_\ell^T$ is an outer product that correlates every pair of channels. Its off-diagonal says *"if this channel is high, so is that one, in this shape"*. Putting it in $C$ is the same as letting each galaxy add $\sum_\ell b_\ell M_\ell$ to its template with $b_\ell \sim \mathcal{N}(0, S^2 \sigma_\ell^2)$ and integrating the $b_\ell$ out via the Woodbury identity.
@@ -46,47 +52,29 @@ Because the mode term scales with the galaxy's flux $S^2$, $C$ is non-diagonal f
 
 For each template $k$ at trial redshift $z$, the galaxy's continuous brightness $A$ is integrated out under a flat prior in $\ln A$:
 
-$$L_k(z) = \int d\ln A\; \mathcal{N}\!\big(f;\; A\,m_k(z),\; C(z)\big) \tag{4}$$
+$$
+L_k(z) = \int d\ln A\; \mathcal{N}\left(f;\; A\,m_k(z),\; C(z)\right) \tag{4}
+$$
 
 When supplementary broad-band photometry (such as optical *griz*) is included, it enters as its own channel group with its own free amplitude, integrated out separately. Only the optical colours inform the fit, never the flux ratio between surveys — which is where galaxy size or aperture differences would enter.
 
 The likelihood at redshift $z$ is then the weighted sum over all templates:
 
-$$p(f \mid z) = \sum_{k=1}^{K} w_k\, L_k(z) \tag{5}$$
+$$
+p(f \mid z) = \sum_{k=1}^{K} w_k\, L_k(z) \tag{5}
+$$
 
 With a flat prior in $z$, the posterior is $P(z \mid f) \propto p(f \mid z)$, and its median $z_{50}$ is the default point redshift.
 
 ### 4. What is learnt
 
-Everything above — template weights $w_k$, rest-frame corrections $a_0, a_k$, channel zero points $\mathrm{zp}_j$, error floors $s_j$, and the modes $M_\ell, \sigma_\ell$ — is learnt together on spectroscopic training galaxies by maximising the probability assigned to the true redshift:
+Everything above — template weights $w_k$, rest-frame corrections $a_0$ and $a_k$, channel zero points $\mathrm{zp}_j$, error floors $s_j$, and the modes $M_\ell$ and $\sigma_\ell$ — is learnt together on spectroscopic training galaxies by maximising the probability assigned to the true redshift:
 
-$$\max \sum_{g} \tilde{w}_g \left[ \lambda_{\mathrm{cond}} \ln P(z_{\mathrm{spec},g} \mid f_g) + \frac{\lambda_{\mathrm{gen}}}{n_{\mathrm{chan}}} \ln p(f_g \mid z_{\mathrm{spec},g}) \right] - \mathrm{prior} \tag{6}$$
+$$
+\max \sum_{g} \tilde{w}_g \left[ \lambda_{\mathrm{cond}} \ln P(z_{\mathrm{spec},g} \mid f_g) + \frac{\lambda_{\mathrm{gen}}}{n_{\mathrm{chan}}} \ln p(f_g \mid z_{\mathrm{spec},g}) \right] - \mathrm{prior} \tag{6}
+$$
 
-The generative term keeps the $T_k$ real spectra rather than letting them become arbitrary features that only separate redshifts, and smoothness priors keep $a_0, a_k$, and $M_\ell$ near the base templates where data say nothing.
-
----
-
-## Why a likelihood
-
-- **It can say when it has failed:** $P(z \mid f)$ is a model's posterior, with explicit failure flags when the fit runs to a grid edge.
-- **It is not bounded by its training range:** the templates are physical SEDs moved through measured filter curves, not a mapping from fluxes to $z$.
-- **Every learnt piece can be inspected and extended:** adding a new band means adding its filter curve.
-
----
-
-## Benchmarks
-
-### SPHEREx + Legacy Surveys (LSx)
-
-`frostz` was first built for LSx: 102 SPHEREx channels (0.75–5 µm) plus Legacy *griz* as colours only, trained on 573,740 DESI BGS galaxies in ten 10° training cells and scored on held-out sky ($0.05 < z < 0.6$, $r < 20.5$):
-
-- **Templates + learnt weights:** removes the low-$z$ template bias (staying within $\pm 0.001$).
-- **Eight learnt rest-frame modes:** cuts bright-end scatter ($r < 18$) by ~20%, where template mismatch dominates over noise.
-- **Optical *griz* colours:** cuts faint-end scatter ($r \approx 20$) by ~25% and halves faint outliers without introducing size dependence, reaching $\sigma_{\mathrm{NMAD}} = 0.0069$ and $0.46\%$ outliers on held-out DESI galaxies (and $\sigma_{\mathrm{NMAD}} = 0.010$ on complete spectroscopic fields to $r = 20.6$).
-
-### DES Y6 (broad-band *griz*)
-
-A public broad-band *griz* benchmark on DES Y6 is underway and will be added here.
+The generative term keeps the $T_k$ real spectra rather than letting them become arbitrary features that only separate redshifts, and smoothness priors keep $a_0$, $a_k$, and $M_\ell$ near the base templates where data say nothing.
 
 ---
 
