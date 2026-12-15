@@ -2,7 +2,11 @@
 
 # frostz
 
-`frostz` is a code for probabilistic galaxy redshift estimation. It relies on a template bank of 1,000 stellar-population templates, and the probability distribution for the redshift of a particular galaxy is calculated by summing the likelihoods of each of the templates.
+`frostz` is a code for probabilistic galaxy redshift estimation. It relies on a template bank of 1,000 stellar-population templates, and the probability distribution for the redshift of a particular galaxy is calculated by summing the likelihoods of each of the templates:
+
+$$
+P(z \mid f) \propto \sum_{k} w_k\, p(f \mid z, k)
+$$
 
 Since stellar population synthesis is difficult, part of `frostz` is learnt using spectroscopic redshifts. `frostz` learns:
 
