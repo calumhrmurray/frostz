@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "frostz"
-version = "0.1.0"
+version = "0.2.0"
 description = "Probability-summed template-fitting photometric redshifts with learnt rest-frame modes."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -36,7 +36,7 @@ train = ["jax>=0.4.30"]
 library = ["astropy>=5.0"]
 plot = ["matplotlib>=3.7"]
 dev = ["pytest>=7.0", "matplotlib>=3.7"]
-all = ["numba>=0.59", "jax>=0.4.30", "matplotlib>=3.7", "pytest>=7.0"]
+all = ["numba>=0.59", "jax>=0.4.30", "astropy>=5.0", "matplotlib>=3.7", "pytest>=7.0"]
 
 [project.scripts]
 frostz = "frostz.cli:main"

@@ -10,7 +10,7 @@ from .prior import MagnitudePrior, colour_groups
 from .response import Filter, FilterBank, concat_filter_banks, log_zgrid
 from .train import TrainConfig, extract_residual_modes, nz_flat_weights, train_bank, training_weights
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Filter",
