@@ -11,3 +11,4 @@ venv/
 .DS_Store
 *.npz
 !examples/*.npz
+!tests/data/*.npz

@@ -14,6 +14,7 @@ that a flat :math:`f_\\nu = 1` spectrum yields 1 in every channel at every redsh
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -46,6 +47,18 @@ def log_zgrid(
     if z_min < 0 or z_max <= z_min or dlnz <= 0:
         raise ValueError("Require 0 <= z_min < z_max and dlnz > 0.")
     return np.exp(np.arange(np.log1p(z_min), np.log1p(z_max), dlnz)) - 1.0
+
+
+def igm_transmission(wave_obs_um: ArrayLike, z: float) -> NDArray[np.float64]:
+    """Mean transmission of the intergalactic medium towards redshift ``z`` (Madau 1995).
+
+    Lyman alpha to delta; nothing passes below the Lyman limit.
+    """
+    lam = np.asarray(wave_obs_um, dtype=np.float64) * 1e4
+    tau = np.zeros_like(lam)
+    for line, coefficient in ((1216.0, 0.0036), (1026.0, 0.0017), (973.0, 0.0012), (950.0, 0.00093)):
+        tau += np.where(lam < line * (1.0 + z), coefficient * (lam / line) ** 3.46, 0.0)
+    return np.where(lam < 912.0 * (1.0 + z), 0.0, np.exp(-tau))
 
 
 def _trapz(y: NDArray[np.float64], x: NDArray[np.float64]) -> float:
@@ -214,6 +227,7 @@ class FilterBank:
         z_grid: ArrayLike,
         *,
         hold_edges: bool = True,
+        igm: bool = False,
         chunk: int = 256,
     ) -> NDArray[np.float64]:
         """Integrate rest-frame spectra ``fnu`` through all channels at each redshift.
@@ -230,6 +244,8 @@ class FilterBank:
             If True, extrapolate ``fnu`` flatly outside ``[wave_um[0], wave_um[-1]]``
             (matching ``frostz``'s handling of optical bands blueward of the template
             grid edge). If False, treat ``fnu`` as zero outside the grid.
+        igm : bool
+            Multiply the spectra by :func:`igm_transmission` at each redshift.
         chunk : int
             Number of spectra to integrate per batch.
 
@@ -245,6 +261,16 @@ class FilterBank:
             raise ValueError("wave_um must be 1D and strictly increasing.")
         if F.shape[1] != len(wave):
             raise ValueError(f"fnu has {F.shape[1]} wavelength pixels, expected {len(wave)}.")
+
+        rest = self.pivot_um / (1.0 + zg.min())
+        outside = (rest < wave[0]) | (rest > wave[-1])
+        if hold_edges and outside.any():
+            names = ", ".join(name for name, out in zip(self.names, outside) if out)
+            warnings.warn(
+                f"The spectra cover {wave[0]:.4g} to {wave[-1]:.4g} um, which does not reach {names} at "
+                f"z = {zg.min():.3g}. They are continued as a constant there. Wavelengths must be in microns.",
+                stacklevel=2,
+            )
 
         if hold_edges:
             min_rest = float(self._edges_flat.min()) / (1.0 + float(zg.max()))
@@ -263,6 +289,9 @@ class FilterBank:
             cT = _cumint(wave_ext, T)
             for iz, z in enumerate(zg):
                 inv1z = 1.0 / (1.0 + z)
+                if igm:
+                    T = F_ext[s : s + chunk] * igm_transmission(wave_ext * (1.0 + z), z)
+                    cT = _cumint(wave_ext, T)
                 cq = _cum_at(self._edges_flat * inv1z, wave_ext, T, cT)
                 for m in range(self.n_channels):
                     a, b = self._eoff[m], self._eoff[m + 1]
@@ -277,6 +306,7 @@ class FilterBank:
         z_grid: ArrayLike,
         *,
         hold_edges: bool = True,
+        igm: bool = False,
         dtype: np.dtype | type = np.float32,
     ) -> NDArray[np.floating]:
         """Build the linear response tensor ``R[iz, j, ilam]`` on a rest-frame grid.
@@ -289,7 +319,7 @@ class FilterBank:
         n_lam = len(wave)
         eye = np.eye(n_lam, dtype=np.float64)
         # integrate returns [nz, n_lam, M]; transpose to [nz, M, n_lam]
-        R = self.integrate(wave, eye, z_grid, hold_edges=hold_edges)
+        R = self.integrate(wave, eye, z_grid, hold_edges=hold_edges, igm=igm)
         return np.transpose(R, (0, 2, 1)).astype(dtype, copy=False)
 
 
