@@ -32,10 +32,10 @@ dependencies = [
 [project.optional-dependencies]
 numba = ["numba>=0.59"]
 jax = ["jax>=0.4.30"]
-train = ["torch>=2.0"]
+train = ["jax>=0.4.30"]
 plot = ["matplotlib>=3.7"]
 dev = ["pytest>=7.0", "matplotlib>=3.7"]
-all = ["torch>=2.0", "matplotlib>=3.7", "pytest>=7.0"]
+all = ["numba>=0.59", "jax>=0.4.30", "matplotlib>=3.7", "pytest>=7.0"]
 
 [project.scripts]
 frostz = "frostz.cli:main"

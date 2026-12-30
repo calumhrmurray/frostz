@@ -15,21 +15,22 @@ where :math:`P(z \\mid f) \\propto p(f \\mid z)` under a flat prior in :math:`z`
   computes the leading rest-frame eigenvectors of cross-channel residuals
   :math:`(f - m)/S` at :math:`z_{\\mathrm{spec}}`, directly initialising the
   rest-frame mismatch modes :math:`M_\\ell(\\lambda)` and widths :math:`\\sigma_\\ell`.
-* :func:`train_bank` performs joint gradient-descent optimisation of
-  ``(a0, a, log_zp, log_error_floor, log_weights)`` and optionally ``(modes, mode_widths)``
-  using PyTorch (``pip install frostz[train]``).
+* :func:`train_bank` learns everything together by gradient descent, with JAX
+  (``pip install 'frostz[train]'``), and then the magnitude prior if there is one.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import warnings
+from dataclasses import dataclass, replace
+from typing import Literal, Sequence
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from .bank import TemplateBank
-from .likelihood import flux_scale, map_spectrum, prepare_diagonal, smooth_flux
-from .posterior import trap_weights
+from .likelihood import floor_flux_and_scale, flux_scale, map_spectrum, prepare_diagonal, smooth_flux
+from .prior import MagnitudePrior, colour_groups
 from .response import FilterBank, log_zgrid
 
 
@@ -178,9 +179,110 @@ def extract_residual_modes(
     return modes, widths
 
 
+def training_weights(
+    z_spec: ArrayLike,
+    mag: ArrayLike | None = None,
+    *,
+    target_mag: ArrayLike | None = None,
+    target_weights: ArrayLike | None = None,
+    z_step: float = 0.05,
+    z_cap: float = 10.0,
+    mag_step: float = 0.5,
+    mag_cap: float = 20.0,
+) -> NDArray[np.float64]:
+    """Weights that make a spectroscopic sample count like the galaxies to be fitted. Mean 1.
+
+    Spectra are plentiful where they were easy to take. The weights are first flat in
+    :math:`\\ln(1 + z)`. With ``mag`` they are then flat in magnitude too, or, with
+    ``target_mag``, follow the magnitudes of that sample, each counted by ``target_weights``.
+
+    Parameters
+    ----------
+    z_spec, mag : array-like of shape ``(n_obj,)``
+        Redshifts and reference magnitudes of the training galaxies.
+    target_mag, target_weights : array-like, optional
+        Magnitudes and weights of the sample the model is meant for.
+    z_step, mag_step : float
+        Bin widths in :math:`\\ln(1 + z)` and in magnitude.
+    z_cap, mag_cap : float
+        Largest weight a sparse bin may get, relative to the fullest (``z``, flat ``mag``)
+        or to the mean (``target_mag``).
+    """
+    if target_mag is not None and mag is None:
+        raise ValueError("Matching target_mag needs mag, the magnitudes of the training galaxies.")
+    z = np.asarray(z_spec, dtype=np.float64)
+    weights = _flat_in(np.log1p(np.maximum(z, 0.0)), z_step, z_cap)
+    if mag is None:
+        return weights / weights.mean()
+    mag = np.asarray(mag, dtype=np.float64)
+    if target_mag is None:
+        weights = weights * _flat_in(mag, mag_step, mag_cap)
+        return weights / weights.mean()
+
+    target = np.asarray(target_mag, dtype=np.float64)
+    count = np.ones(len(target)) if target_weights is None else np.asarray(target_weights, dtype=np.float64)
+    good = np.isfinite(target) & (count > 0)
+    low = min(mag.min(), target[good].min())
+    edges = np.arange(low, max(mag.max(), target[good].max()) + mag_step, mag_step)
+    edges[-1] = np.inf
+    have = np.histogram(mag, edges, weights=weights)[0] / weights.sum()
+    want = np.histogram(target[good], edges, weights=count[good])[0] / count[good].sum()
+    ratio = (want / np.maximum(have, 1e-6))[np.digitize(mag, edges) - 1]
+    weights = weights * ratio
+    weights = np.minimum(weights / weights.mean(), mag_cap)
+    return weights / weights.mean()
+
+
+def _flat_in(x: NDArray[np.float64], step: float, cap: float) -> NDArray[np.float64]:
+    """Inverse of the number of galaxies in each bin of ``x``, capped, mean 1."""
+    bins = np.floor((x - x.min()) / step).astype(int)
+    counts = np.bincount(bins)
+    weights = np.minimum(cap, counts.max() / counts[bins])
+    return weights / weights.mean()
+
+
 @dataclass
 class TrainConfig:
-    """Hyperparameters for joint gradient-descent training via :func:`train_bank`."""
+    """Settings of :func:`train_bank`.
+
+    What is learnt:
+
+    corrections : ``"template"``, ``"group"``, ``"shared"`` or ``"none"``
+        Whose rest-frame corrections are learnt besides the shared one: each template's,
+        one per colour group (fewer numbers, for few bands or few spectra), nobody's; or
+        no correction at all.
+    learn_error_scale : bool
+        Also learn a factor on the measured errors of each channel, at least 1.
+    learn_modes, learn_mode_widths : bool
+        Also learn the bank's modes, or their widths.
+    reference_channel : int, optional
+        Channel whose zero point stays where it is. Only ratios of zero points matter.
+    n_groups : int
+        Colour groups of templates, for ``corrections="group"`` and the magnitude prior.
+
+    How:
+
+    epochs, batch_size, lr, lr_weights, lr_modes, seed
+        Passes over the sample, galaxies per step, and learning rates of the Adam optimiser.
+    prior_epochs, prior_lr
+        The same for the magnitude prior, which is learnt afterwards.
+    lam_cond, lam_gen
+        :math:`\\lambda_{\\mathrm{cond}}` and :math:`\\lambda_{\\mathrm{gen}}` of Eq. (6).
+    worst_cond, worst_gen : float, optional
+        Galaxies less probable than this (in ln p, with fluxes in units of the galaxy's largest) pull no further. A few wrong
+        spectroscopic redshifts otherwise dominate a large sample; 8 and 30 work.
+    flatten_nz, nz_cap
+        Weight galaxies flat in redshift, unless ``weights`` are given.
+    device : ``"auto"``, ``"cpu"`` or ``"gpu"``
+
+    Widths of the priors that keep the corrections small and smooth:
+
+    tau_a, tau_a0, tau_zp, tau_scale, tau_weights, tau_mode
+        Size of the per-template and shared corrections, the log zero points, log error
+        scales, log weights, and changes of the modes.
+    tau_smooth, tau_smooth_a0, tau_mode_smooth
+        Second differences between knots. ``tau_smooth_a0`` defaults to ``tau_smooth``.
+    """
 
     epochs: int = 10
     batch_size: int = 128
@@ -201,6 +303,17 @@ class TrainConfig:
     nz_cap: float = 10.0
     seed: int = 0
     device: str = "auto"
+    corrections: Literal["template", "group", "shared", "none"] = "template"
+    learn_error_scale: bool = False
+    reference_channel: int | None = None
+    n_groups: int = 6
+    prior_epochs: int = 35
+    prior_lr: float = 8e-3
+    worst_cond: float | None = None
+    worst_gen: float | None = None
+    tau_smooth_a0: float | None = None
+    tau_scale: float = 0.5
+    tau_weights: float = np.inf
 
 
 def train_bank(
@@ -213,231 +326,109 @@ def train_bank(
     ok: ArrayLike | None = None,
     z_grid: ArrayLike | None = None,
     config: TrainConfig | None = None,
+    weights: ArrayLike | None = None,
+    mag: ArrayLike | None = None,
+    mag_band: str = "r",
+    prior_samples: Sequence[ArrayLike] | None = None,
+    prior_mix: ArrayLike | None = None,
+    response: NDArray[np.floating] | None = None,
 ) -> tuple[TemplateBank, list[dict[str, float]]]:
-    """Jointly train a :class:`TemplateBank` on spectroscopic galaxies (Eq. 6).
+    """Train a :class:`TemplateBank` on galaxies with spectroscopic redshifts (Eq. 6).
 
-    Requires PyTorch (``pip install frostz[train]``). Returns a new trained
-    :class:`TemplateBank` (leaving the input unchanged) and a per-epoch history list.
+    Needs JAX (``pip install 'frostz[train]'``).
+
+    Parameters
+    ----------
+    bank, filters
+        The starting point, left unchanged, and the channels.
+    flux, variance, ok
+        Photometry of the training galaxies, as in :func:`frostz.fit`.
+    z_spec : array-like of shape ``(n_obj,)``
+        Their spectroscopic redshifts.
+    z_grid : array-like, optional
+        Redshift grid of the training. Must cover ``z_spec``.
+    config : TrainConfig, optional
+    weights : array-like of shape ``(n_obj,)``, optional
+        How much each galaxy counts, for instance from :func:`training_weights`.
+    mag : array-like of shape ``(n_obj,)``, optional
+        Magnitudes in a reference band. When given, a :class:`MagnitudePrior` is learnt
+        after everything else, and the trained bank needs ``mag`` to fit.
+    mag_band : str
+        Name of that band, kept with the prior and used in messages.
+    prior_samples : sequence of bool arrays of shape ``(n_obj,)``, optional
+        Learn one prior from each of these subsets and mix them. By default one, from all.
+    prior_mix : array-like, optional
+        Weights of the mixture. Equal by default.
+    response : ndarray, optional
+        Precomputed :meth:`FilterBank.response_tensor` on ``z_grid``, for instance with ``igm=True``.
+
+    Returns
+    -------
+    bank : TemplateBank
+    history : list of dict
+        Mean :math:`\\ln P(z_{\\mathrm{spec}} \\mid f)` (``cond_lnp``) and
+        :math:`\\ln p(f \\mid z_{\\mathrm{spec}})` per channel (``gen_lnp``) in each epoch.
     """
     try:
-        import torch
+        from .train_jax import learn_bank, learn_prior
     except ImportError as exc:
-        raise ImportError(
-            "train_bank requires PyTorch. Install it with `pip install frostz[train]`."
-        ) from exc
+        raise ImportError("Training needs JAX: pip install 'frostz[train]'.") from exc
 
     cfg = TrainConfig() if config is None else config
-    torch.manual_seed(cfg.seed)
-    rng = np.random.default_rng(cfg.seed)
-    if cfg.device == "auto":
-        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        dev = torch.device(cfg.device)
+    if cfg.corrections not in ("template", "group", "shared", "none"):
+        raise ValueError(f"corrections is {cfg.corrections!r}, expected 'template', 'group', 'shared' or 'none'.")
+    if prior_samples is not None and mag is None:
+        raise ValueError("prior_samples needs mag, the magnitudes the prior depends on.")
+    if (cfg.learn_modes or cfg.learn_mode_widths) and not bank.n_modes:
+        warnings.warn("The bank has no modes to learn: set bank.modes first, see extract_residual_modes.", stacklevel=2)
+    z = np.asarray(z_spec, dtype=np.float64)
+    grid_z = log_zgrid(z_min=0.001, z_max=max(float(z.max()) + 0.2, 1.0)) if z_grid is None else np.asarray(z_grid, dtype=np.float64)
+    if mag is not None:
+        mag = np.asarray(mag, dtype=np.float64)
+        if mag.shape != z.shape or not np.all(np.isfinite(mag)):
+            raise ValueError("mag must hold one finite magnitude per training galaxy.")
+    if not np.all((z >= grid_z[0]) & (z <= grid_z[-1])):
+        raise ValueError(f"z_spec must lie within z_grid, {grid_z[0]:.3f} to {grid_z[-1]:.3f}: extend the grid or cut the sample.")
 
-    f = np.atleast_2d(np.asarray(flux, dtype=np.float32))
-    var = np.atleast_2d(np.asarray(variance, dtype=np.float32))
-    zs = np.asarray(z_spec, dtype=np.float64)
-    mask = (
-        np.isfinite(f) & np.isfinite(var) & (var > 0)
-        if ok is None
-        else (np.asarray(ok, dtype=bool) & np.isfinite(f) & np.isfinite(var) & (var > 0))
-    )
-    zg = log_zgrid(z_min=0.001, z_max=max(float(zs.max()) + 0.2, 1.0)) if z_grid is None else np.asarray(z_grid, dtype=np.float64)
-
-    g0 = bank.channel_groups[0]
-    fs = smooth_flux(f, mask, primary_channels=g0).astype(np.float32)
-    sc = flux_scale(fs, mask, primary_channels=g0).astype(np.float32)
-    wts = nz_flat_weights(zs, z_max=float(zs.max()), cap=cfg.nz_cap) if cfg.flatten_nz else np.ones(len(zs))
-
-    R_np = filters.response_tensor(bank.wave_um, zg, dtype=np.float32)  # [nz, M, nlam]
-    R = torch.as_tensor(R_np, device=dev, dtype=torch.float32)
-    lnT0 = torch.as_tensor(np.log(bank.base_templates), device=dev, dtype=torch.float32)
-    H = torch.as_tensor(bank._H, device=dev, dtype=torch.float32)
-    tw_log = torch.as_tensor(np.log(np.maximum(trap_weights(zg), 1e-30)), device=dev, dtype=torch.float32)
-    u = np.log1p(zg)
-
-    a0 = torch.tensor(bank.a0, device=dev, dtype=torch.float32, requires_grad=True)
-    a = torch.tensor(bank.a, device=dev, dtype=torch.float32, requires_grad=True)
-    g = torch.tensor(bank.log_zp, device=dev, dtype=torch.float32, requires_grad=True)
-    lnsig = torch.tensor(bank.log_error_floor, device=dev, dtype=torch.float32, requires_grad=True)
-    lnw = torch.tensor(bank.log_weights, device=dev, dtype=torch.float32, requires_grad=True)
-
-    groups_t = [torch.as_tensor(gr, device=dev, dtype=torch.long) for gr in bank.channel_groups]
-    has_modes = bank.n_modes > 0
-    spx_mask = torch.zeros(bank.n_channels, device=dev, dtype=torch.float32)
-    spx_mask[groups_t[0]] = 1.0
-
-    opt_groups = [
-        {"params": [a, a0], "lr": cfg.lr},
-        {"params": [g, lnsig], "lr": cfg.lr},
-        {"params": [lnw], "lr": cfg.lr_weights},
-    ]
-
-    Bk0 = Bk = lns = Lrest_fixed = None
-    if has_modes:
-        if cfg.learn_modes:
-            kn = np.log(bank.knots_um)
-            B0 = np.stack([np.interp(kn, np.log(bank.wave_um), bank.modes[r]) for r in range(bank.n_modes)]).astype(np.float32)
-            Bk0 = torch.as_tensor(B0, device=dev, dtype=torch.float32)
-            Bk = Bk0.clone().requires_grad_(True)
-            opt_groups.append({"params": [Bk], "lr": cfg.lr_modes})
-        else:
-            Lrest_fixed = torch.as_tensor(bank.modes, device=dev, dtype=torch.float32)
-        lns = torch.tensor(np.log(np.maximum(bank.mode_widths, 1e-6)), device=dev, dtype=torch.float32, requires_grad=cfg.learn_mode_widths)
-        if cfg.learn_mode_widths:
-            opt_groups.append({"params": [lns], "lr": cfg.lr_modes * 5.0})
-
-    opt = torch.optim.Adam(opt_groups)
-    n_tr = len(f)
-    n_steps = max(1, cfg.epochs * max(1, (n_tr + cfg.batch_size - 1) // cfg.batch_size))
-    sched = torch.optim.lr_scheduler.LambdaLR(
-        opt,
-        lambda s: min(1.0, (s + 1) / max(1, min(50, n_steps // 4))) * 0.5 * (1.0 + np.cos(np.pi * min(s, n_steps) / n_steps)),
-    )
-    n_chan_mean = float(np.maximum(mask.sum(axis=1).mean(), 1.0))
-
-    f_t = torch.as_tensor(np.where(mask, f, 0.0), device=dev, dtype=torch.float32)
-    var_t = torch.as_tensor(np.where(mask, var, 1.0), device=dev, dtype=torch.float32)
-    fs_t = torch.as_tensor(fs, device=dev, dtype=torch.float32)
-    ok_t = torch.as_tensor(mask, device=dev, dtype=torch.bool)
-    sc_t = torch.as_tensor(sc, device=dev, dtype=torch.float32)
-
-    def _lnl_batch(idx_np: NDArray[np.int64]) -> tuple["torch.Tensor", "torch.Tensor"]:
-        idx = torch.as_tensor(idx_np, device=dev, dtype=torch.long)
-        fb = f_t[idx]
-        vb = var_t[idx] + (fs_t[idx] * lnsig.exp()) ** 2
-        okb = ok_t[idx]
-        vb = torch.where(okb, vb.clamp_min(1e-30), torch.ones_like(vb))
-        wb = torch.where(okb, 1.0 / vb, torch.zeros_like(vb))
-        wfb = wb * fb
-        qb = (wfb * fb).sum(dim=1)
-        ldb = (torch.log(vb) * okb).sum(dim=1)
-
-        T = (lnT0 + (a + a0[None, :]) @ H.T).exp()  # [K, nlam]
-        Phi = torch.einsum("zml,kl->zkm", R, T) * g.exp()[None, None, :]  # [nz, K, M]
-
-        g0t = groups_t[0]
-        P0 = Phi.index_select(2, g0t)  # [nz, K, M0]
-        w0 = wb.index_select(1, g0t)
-        wf0 = wfb.index_select(1, g0t)
-
-        if has_modes:
-            assert lns is not None
-            L_rest = Bk @ H.T if Bk is not None else Lrest_fixed
-            assert L_rest is not None
-            Lz = torch.einsum("zml,rl->zmr", R, L_rest) * (g.exp() * spx_mask)[None, :, None]
-            L0 = Lz.index_select(1, g0t)  # [nz, M0, nl]
-            nl = L0.shape[2]
-            WL = w0.T[None, :, :, None] * L0[:, :, None, :]  # [nz, M0, B, nl]
-            uf = torch.einsum("zml,bm->zbl", L0, wf0)
-            LWL = torch.einsum("zml,zmbj->zblj", L0, WL)
-            sig2 = (sc_t[idx, None] * lns.exp()[None, :]).pow(2).clamp_min(1e-20)
-            Km = LWL + torch.diag_embed(1.0 / sig2)[None]
-            Lc = torch.linalg.cholesky(Km)
-            eye = torch.eye(nl, device=dev, dtype=torch.float32).expand_as(Lc)
-            Li = torch.linalg.solve_triangular(Lc, eye, upper=False)
-            yf = torch.einsum("zbij,zbj->zbi", Li, uf)
-            U = (P0 @ WL.reshape(len(zg), len(g0t), len(idx_np) * nl)).reshape(len(zg), bank.n_templates, len(idx_np), nl)
-            V = torch.einsum("zbij,zkbj->zkbi", Li, U)
-            num = P0 @ wf0.T - (V * yf[:, None]).sum(dim=3)
-            den = ((P0 * P0) @ w0.T - (V * V).sum(dim=3)).clamp_min(1e-30)
-            qz = qb[None, :] - (yf * yf).sum(dim=2)
-            logdet = 2.0 * torch.log(torch.diagonal(Lc, dim1=2, dim2=3)).sum(dim=2) + torch.log(sig2).sum(dim=1)[None, :]
-            sA = den.sqrt().reciprocal()
-            A = torch.maximum(num / den, sA)
-            tt = -0.5 * qz[:, None, :] + A * num - 0.5 * A * A * den + torch.log((sA / A).clamp(1e-5, 1.0)) - 0.5 * logdet[:, None, :]
-        else:
-            num = P0 @ wf0.T
-            den = ((P0 * P0) @ w0.T).clamp_min(1e-30)
-            sA = den.sqrt().reciprocal()
-            A = torch.maximum(num / den, sA)
-            tt = -0.5 * qb[None, None, :] + A * num - 0.5 * A * A * den + torch.log((sA / A).clamp(1e-5, 1.0))
-
-        for gr in groups_t[1:]:
-            wg = wb.index_select(1, gr)
-            has_g = (wg > 0).any(dim=1)[None, None, :]
-            Pg = Phi.index_select(2, gr)
-            num_g = Pg @ wfb.index_select(1, gr).T
-            den_g = ((Pg * Pg) @ wg.T).clamp_min(1e-30)
-            sA_g = den_g.sqrt().reciprocal()
-            A_g = torch.maximum(num_g / den_g, sA_g)
-            term_g = A_g * num_g - 0.5 * A_g * A_g * den_g + torch.log((sA_g / A_g).clamp(1e-5, 1.0))
-            tt = tt + torch.where(has_g, term_g, torch.zeros_like(tt))
-
-        lnw_norm = torch.log_softmax(lnw, dim=0)[None, :, None]
-        return torch.logsumexp(tt + lnw_norm, dim=1).T, ldb
-
-    def _prior() -> "torch.Tensor":
-        p = 0.5 * (a ** 2).sum() / (cfg.tau_a ** 2) + 0.5 * (a0 ** 2).sum() / (cfg.tau_a0 ** 2)
-        p = p + 0.5 * (g ** 2).sum() / (cfg.tau_zp ** 2)
-        if a.shape[1] >= 3:
-            da = a[:, 2:] - 2.0 * a[:, 1:-1] + a[:, :-2]
-            d0 = a0[2:] - 2.0 * a0[1:-1] + a0[:-2]
-            p = p + 0.5 * (da ** 2).sum() / (cfg.tau_smooth ** 2) + 0.5 * (d0 ** 2).sum() / (cfg.tau_smooth ** 2)
-        if Bk is not None and Bk0 is not None:
-            p = p + 0.5 * ((Bk - Bk0) ** 2).sum() / (cfg.tau_mode ** 2)
-            if Bk.shape[1] >= 3:
-                d2 = Bk[:, 2:] - 2.0 * Bk[:, 1:-1] + Bk[:, :-2]
-                p = p + 0.5 * (d2 ** 2).sum() / (cfg.tau_mode_smooth ** 2)
-        return p / float(n_tr)
-
-    history: list[dict[str, float]] = []
-    for ep in range(cfg.epochs):
-        perm = rng.permutation(n_tr)
-        cond_sum = 0.0
-        gen_sum = 0.0
-        n_batches = 0
-        for s0 in range(0, n_tr, cfg.batch_size):
-            b = perm[s0 : s0 + cfg.batch_size]
-            if len(b) == 0:
-                continue
-            opt.zero_grad(set_to_none=True)
-            L, ld = _lnl_batch(b)
-            ut = np.log1p(zs[b])
-            j = np.clip(np.searchsorted(u, ut) - 1, 0, len(zg) - 2)
-            fr = torch.as_tensor(np.clip((ut - u[j]) / (u[j + 1] - u[j]), 0.0, 1.0), device=dev, dtype=torch.float32)
-            rows = torch.arange(len(b), device=dev)
-            jt = torch.as_tensor(j, device=dev, dtype=torch.long)
-            Lz_true = (1.0 - fr) * L[rows, jt] + fr * L[rows, jt + 1]
-            cond = Lz_true - torch.logsumexp(L + tw_log[None, :], dim=1)
-            gen = (Lz_true - 0.5 * ld) / n_chan_mean
-            wt = torch.as_tensor(wts[b], device=dev, dtype=torch.float32)
-            loss = -(wt * cond).mean() * cfg.lam_cond - cfg.lam_gen * (wt * gen).mean() + _prior()
-            loss.backward()
-            opt.step()
-            sched.step()
-            cond_sum += float(cond.detach().mean().item())
-            gen_sum += float(gen.detach().mean().item())
-            n_batches += 1
-        history.append(
-            dict(
-                epoch=float(ep),
-                cond_lnp=cond_sum / max(n_batches, 1),
-                gen_lnp=gen_sum / max(n_batches, 1),
-            )
+    f = np.atleast_2d(np.asarray(flux, dtype=np.float64))
+    var = np.atleast_2d(np.asarray(variance, dtype=np.float64))
+    if f.shape != var.shape or f.shape != (len(z), bank.n_channels):
+        raise ValueError(
+            f"flux {f.shape} and variance {var.shape} must both have shape (galaxies, channels) = ({len(z)}, {bank.n_channels})."
         )
+    mask = np.isfinite(f) & np.isfinite(var) & (var > 0)
+    if ok is not None:
+        mask &= np.atleast_2d(np.asarray(ok, dtype=bool))
+    if weights is None:
+        weights = nz_flat_weights(z, z_max=float(z.max()), cap=cfg.nz_cap) if cfg.flatten_nz else np.ones(len(z))
+    sample = _training_sample(bank, f, var, mask, z, np.asarray(weights, dtype=np.float64))
 
-    new_modes = bank.modes.copy()
-    new_widths = bank.mode_widths.copy()
-    if has_modes:
-        if Bk is not None:
-            new_modes = (Bk.detach().cpu().numpy().astype(np.float64) @ bank._H.T)
-        if lns is not None:
-            new_widths = np.exp(lns.detach().cpu().numpy().astype(np.float64))
+    if response is None:
+        response = filters.response_tensor(bank.wave_um, grid_z)
+    group = colour_groups(bank.wave_um, bank.base_templates, cfg.n_groups) if mag is not None or cfg.corrections == "group" else None
+    trained, history = learn_bank(bank, sample, grid_z, response, group, cfg)
 
-    trained = TemplateBank(
-        wave_um=bank.wave_um.copy(),
-        base_templates=bank.base_templates.copy(),
-        n_channels=bank.n_channels,
-        log_weights=lnw.detach().cpu().numpy().astype(np.float64),
-        a0=a0.detach().cpu().numpy().astype(np.float64),
-        a=a.detach().cpu().numpy().astype(np.float64),
-        knots_um=bank.knots_um.copy(),
-        knot_step=bank.knot_step,
-        log_zp=g.detach().cpu().numpy().astype(np.float64),
-        log_error_floor=lnsig.detach().cpu().numpy().astype(np.float64),
-        modes=new_modes,
-        mode_widths=new_widths,
-        channel_groups=bank.channel_groups,
-    )
+    if mag is not None:
+        start = replace(MagnitudePrior.starting_point(group, band=mag_band), log_share=trained.log_weights[None])
+        grid = trained.grid(filters, grid_z, response=response)
+        subsets = [np.ones(len(z), dtype=bool)] if prior_samples is None else [np.asarray(s, dtype=bool) for s in prior_samples]
+        priors = [learn_prior(grid, start, sample, mag, np.flatnonzero(s), replace(cfg, seed=cfg.seed + i)) for i, s in enumerate(subsets)]
+        trained.prior = MagnitudePrior.mixture(priors, prior_mix)
     return trained, history
+
+
+def _training_sample(bank, flux, variance, ok, z_spec, weights) -> dict[str, NDArray]:
+    """Photometry in units of each galaxy's largest flux, with what the loss needs beside it."""
+    primary = bank.channel_groups[0]
+    floor_flux, scale = floor_flux_and_scale(flux, variance, ok, primary, bank.error_floor_flux)
+    unit = np.where(ok, np.maximum(np.abs(flux), np.sqrt(variance)), 0.0).max(axis=1, initial=1e-300)
+    return dict(
+        flux=np.where(ok, flux, 0.0) / unit[:, None],
+        error=np.sqrt(np.where(ok, variance, 1.0)) / unit[:, None],
+        floor_flux=floor_flux / unit[:, None],
+        scale=scale / unit,
+        ln_unit=np.log(unit),
+        ok=ok,
+        z=z_spec,
+        weight=weights,
+    )
