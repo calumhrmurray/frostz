@@ -263,3 +263,28 @@ def test_prior_that_falls_very_steeply(engine) -> None:
     ref = frostz.fit(cat.flux, cat.variance, grid, edge="none", **kwargs)
     post = frostz.fit(cat.flux, cat.variance, grid, edge="none", engine=engine, **kwargs)
     np.testing.assert_allclose(post.averages["index"], ref.averages["index"], atol=0.05)
+
+
+@pytest.mark.parametrize("engine", ["numpy", "numba", "jax"])
+def test_a_galaxy_with_no_possible_redshift_fails(engine) -> None:
+    if engine != "numpy":
+        pytest.importorskip(engine)
+    cat, grid, extra = _model(False, True)
+    n_mix, n_groups = grid.prior.z0_const.shape
+    grid.prior = replace(
+        grid.prior, log_beta_ratio=np.full((n_mix, n_groups), 6.0), z0_const=np.full((n_mix, n_groups), -10.0)
+    )
+    with np.errstate(all="ignore"):
+        post = frostz.fit(cat.flux, cat.variance, grid, engine=engine, **extra)
+    assert post.fail.all() and np.isnan(post.z50).all() and np.all(post.z_ml == -1.0)
+
+
+def test_command_line_ignores_magnitudes_without_a_prior(tmp_path) -> None:
+    from frostz.cli import main
+
+    cat, grid, extra = _model(False, False)
+    grid.save(tmp_path / "model.npz")
+    np.savez(tmp_path / "data.npz", flux=cat.flux, variance=cat.variance, mag=np.full(60, 21.0))
+    out = tmp_path / "out.npz"
+    main(["fit", "--bank", str(tmp_path / "model.npz"), "--data", str(tmp_path / "data.npz"), "--out", str(out)])
+    np.testing.assert_allclose(np.load(out)["z50"], frostz.fit(cat.flux, cat.variance, grid).z50)

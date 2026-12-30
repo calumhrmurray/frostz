@@ -139,7 +139,8 @@ def learn_prior(grid: ModelGrid, start: MagnitudePrior, sample: dict, mag, rows,
     )
     group = jnp.asarray(start.group)
     member = jnp.asarray(np.arange(start.n_groups)[:, None] == start.group)
-    ln_z = jnp.asarray(np.log(grid.z_grid), dtype=jnp.float32)
+    # A grid may start at z = 0, where the prior is 0 but its gradient would be NaN.
+    ln_z = jnp.asarray(np.log(np.maximum(grid.z_grid, 1e-30)), dtype=jnp.float32)
     log_z_weight = jnp.asarray(np.log(trap_weights(grid.z_grid)), dtype=jnp.float32)
     flux = jnp.asarray(grid.flux, dtype=jnp.float32)
     mode_flux = jnp.asarray(grid.mode_flux, dtype=jnp.float32)

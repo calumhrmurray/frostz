@@ -199,11 +199,13 @@ def summarise_posterior(
     """
     z = np.asarray(z_grid, dtype=np.float64)
     lnl = np.atleast_2d(np.asarray(ln_like, dtype=np.float64))
+    empty = ~np.isfinite(lnl).any(axis=1)  # no redshift is possible, so none may be reported
     lnl = np.clip(np.nan_to_num(lnl, nan=-1e20, neginf=-1e20, posinf=-1e20), -1e20, None)
     if summary not in ("spline", "grid"):
         raise ValueError(f"summary must be 'spline' or 'grid', got {summary!r}.")
 
     z_ml, fail = _peak_and_edge(lnl, z, edge)
+    z_ml, fail = np.where(empty, -1.0, z_ml), fail | empty
     pdf = np.exp(np.maximum(lnl - np.max(lnl, axis=1, keepdims=True), -700.0))
     pdf /= np.maximum(pdf @ trap_weights(z), 1e-300)[:, None]
 

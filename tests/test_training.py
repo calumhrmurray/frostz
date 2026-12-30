@@ -169,3 +169,14 @@ def test_training_multiplies_matrices_in_full_single_precision(monkeypatch) -> N
     for program in programs:
         products = [line for line in program.splitlines() if "dot_general" in line]
         assert products and all("precision = [HIGHEST, HIGHEST]" in line for line in products)
+
+
+def test_prior_can_be_learnt_on_a_grid_that_starts_at_zero() -> None:
+    cat = _sample()
+    cfg = frostz.TrainConfig(epochs=1, batch_size=100, n_groups=3, prior_epochs=2)
+    mag = 18.0 + 10.0 * cat.z_true
+    z_grid = np.concatenate([[0.0], Z_GRID])
+    bank, _ = frostz.train_bank(
+        cat.bank, cat.filters, cat.flux, cat.variance, cat.z_true, ok=cat.ok, z_grid=z_grid, config=cfg, mag=mag
+    )
+    assert np.all(np.isfinite(bank.prior.z0_const)) and np.all(np.isfinite(bank.prior.log_alpha))

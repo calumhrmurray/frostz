@@ -98,9 +98,11 @@ def _cmd_fit(args: argparse.Namespace) -> None:
             filters=FilterBank.gaussian_channels(data["centers_um"], resolving_power=data.get("resolving_power", 41.0)),
             z_grid=log_zgrid(z_min=args.z_min, z_max=args.z_max, dlnz=args.dlnz),
         )
+    # A catalogue may hold magnitudes that a model without a prior has no use for.
+    mag = data.get("mag") if model.prior is not None else None
     post = fit(
         data["flux"], data["variance"], model, **tabulate,
-        ok=data.get("ok"), mag=data.get("mag"), engine=args.engine, summary=args.summary,
+        ok=data.get("ok"), mag=mag, engine=args.engine, summary=args.summary,
     )
     np.savez_compressed(
         args.out,
