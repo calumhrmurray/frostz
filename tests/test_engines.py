@@ -250,3 +250,16 @@ def test_numba_works_where_nothing_can_be_written(tmp_path) -> None:
     package.chmod(0o755)
     assert out.returncode == 0, out.stderr
     assert out.stdout.split() == [str(package / "__init__.py"), "False"]
+
+
+@pytest.mark.parametrize("engine", ["numba", "jax"])
+@pytest.mark.filterwarnings("ignore:overflow encountered in cast")
+def test_prior_that_falls_very_steeply(engine) -> None:
+    """Its log is so negative at some redshifts that single precision loses the likelihood beside it."""
+    pytest.importorskip(engine)
+    cat, grid, kwargs = _model(with_modes=False, with_prior=True)
+    kwargs["mag"] = np.full(60, 22.0)
+    grid.prior = replace(grid.prior, log_beta_ratio=np.full((2, 4), 3.5), z0_const=np.full((2, 4), -2.0))
+    ref = frostz.fit(cat.flux, cat.variance, grid, edge="none", **kwargs)
+    post = frostz.fit(cat.flux, cat.variance, grid, edge="none", engine=engine, **kwargs)
+    np.testing.assert_allclose(post.averages["index"], ref.averages["index"], atol=0.05)

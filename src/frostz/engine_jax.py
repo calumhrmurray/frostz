@@ -99,7 +99,8 @@ def template_log_likelihood(flux, wf, w, q, channel_groups, mode_flux, mode_widt
 
 
 def _amplitude_term(num, den):
-    sigma = jax.lax.rsqrt(jnp.maximum(den, 1e-30))
+    den = jnp.maximum(den, 1e-30)
+    sigma = jax.lax.rsqrt(den)
     best = jnp.maximum(num * sigma * sigma, sigma)
     return best * num - 0.5 * best * best * den + jnp.log(jnp.clip(sigma / best, 1e-5, 1.0))
 

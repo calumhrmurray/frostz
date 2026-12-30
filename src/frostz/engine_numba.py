@@ -286,7 +286,8 @@ def _kernel(
                     _marginalise_amplitude(num, den, log_like, ratio)
 
             log_factor = _template_prior(log_group[i, :, iz], share, group_edges, prior)
-            top = -np.inf
+            # Best product of prior and likelihood, as two logs: beside a prior of -1e9 the likelihood would be lost.
+            top_prior, top_like = -np.inf, 0.0
             for g in range(n_group):
                 members = slice(group_edges[g], group_edges[g + 1])
                 if group_edges[g + 1] == group_edges[g]:
@@ -294,11 +295,12 @@ def _kernel(
                 peak = _maximum(log_like[members])
                 if shared + peak > best:  # the ratio is at most 1, so otherwise it cannot improve
                     best = shared + _best_likelihood(log_like[members], ratio[members], best - shared)
-                top = max(top, peak + log_factor[g])
-            if top <= LOWEST:
+                if (log_factor[g] - top_prior) + (peak - top_like) > 0:
+                    top_prior, top_like = np.float64(log_factor[g]), np.float64(peak)
+            if top_prior <= LOWEST:
                 continue  # no galaxy of this magnitude at this redshift
             for g in range(n_group):
-                _add_scalar(log_like[group_edges[g] : group_edges[g + 1]], log_factor[g] - top)
+                _add_scalar(log_like[group_edges[g] : group_edges[g + 1]], (log_factor[g] - top_prior) - top_like)
             if flux.itemsize == 4:
                 _exp(log_like, num, powers)
             else:
@@ -310,7 +312,7 @@ def _kernel(
                 if log_total == -np.inf:
                     continue
                 total = 1.0
-            ln_pz[i, iz] = shared + top + log_total
+            ln_pz[i, iz] = shared + top_like + log_total + top_prior
             for a in range(n_average):
                 mean_z[iz, a] = _dot(post, averages[a, iz]) / total
 
@@ -338,10 +340,10 @@ def _sum_logs(log_like, ratio, log_group, log_factor, log_share, group_edges, po
     for g in range(n_group):
         for k in range(group_edges[g], group_edges[g + 1]):
             for c in range(n_prior):
-                term = float(log_group[c, g]) - float(log_factor[g]) + log_share[c, k]
+                term = np.float64(log_group[c, g]) - np.float64(log_factor[g]) + log_share[c, k]
                 high, low = max(logs[k], term), min(logs[k], term)
                 logs[k] = high + math.log1p(math.exp(low - high)) if low > -np.inf else high
-            logs[k] += float(log_like[k]) + math.log(ratio[k])
+            logs[k] += np.float64(log_like[k]) + math.log(ratio[k])
     top = logs.max()
     if top == -np.inf:
         return top

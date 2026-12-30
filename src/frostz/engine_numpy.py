@@ -9,7 +9,7 @@ from .grid import ModelGrid
 from .likelihood import template_log_likelihood
 from .posterior import trap_weights
 
-BATCH = 256
+BATCH = 64  # 512 templates at 200 redshifts then take about 0.5 GB
 
 
 def tables(grid: ModelGrid) -> None:
