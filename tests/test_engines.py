@@ -210,3 +210,21 @@ def test_prior_on_a_grid_that_starts_at_zero(engine) -> None:
     grid = cat.bank.grid(cat.filters, np.linspace(0.0, 0.9, 40), averages=dict(index=np.arange(20.0)))
     post = frostz.fit(cat.flux, cat.variance, grid, engine=engine, edge="none", **kwargs)
     assert np.isfinite(post.averages["index"]).all() and np.isfinite(post.z50).all()
+
+
+def test_jax_multiplies_matrices_in_full_single_precision(monkeypatch) -> None:
+    """The default is less precise on some GPUs only, so a comparison on a CPU would not show it."""
+    pytest.importorskip("jax")
+    from frostz import engine_jax
+
+    cat, grid, kwargs = _model(with_modes=True, with_prior=True)
+    posterior, programs = engine_jax._posterior, []
+
+    def spy(*args):
+        programs.append(str(posterior.lower(*args).as_text()))
+        return posterior(*args)
+
+    monkeypatch.setattr(engine_jax, "_posterior", spy)
+    frostz.fit(cat.flux, cat.variance, grid, engine="jax", **kwargs)
+    products = [line for line in programs[0].splitlines() if "dot_general" in line]
+    assert products and all("precision = [HIGHEST, HIGHEST]" in line for line in products)

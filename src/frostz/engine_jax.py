@@ -36,7 +36,9 @@ def evaluate(grid: ModelGrid, tables: dict, wf, w, q, scales, mag, **_):
     fill = np.minimum(np.arange(size), n - 1)
     rows = [jnp.asarray(x[fill], dtype=jnp.float32) for x in (wf, w, q, scales, log_group)]
     groups = tuple(tuple(int(j) for j in g) for g in grid.channel_groups)
-    ln_pz, ln_like_max, averages = _posterior(groups, tables, *rows)
+    # By default JAX multiplies matrices in a format of 10 bits on recent NVIDIA GPUs.
+    with jax.default_matmul_precision("highest"):
+        ln_pz, ln_like_max, averages = _posterior(groups, tables, *rows)
     return dict(ln_pz=ln_pz[:n], ln_like_max=ln_like_max[:n], averages=averages[:n])
 
 

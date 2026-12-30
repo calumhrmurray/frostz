@@ -239,7 +239,7 @@ def _minimise(loss, params, rates, data, epochs, cfg, constrain=lambda p: p):
 
     rng = np.random.default_rng(cfg.seed)
     history, i = [], 0
-    with jax.default_device(device):
+    with jax.default_device(device), jax.default_matmul_precision("highest"):  # see engine_jax.evaluate
         m = {name: jnp.zeros_like(params[name]) for name in rates}
         v = dict(m)
         for epoch in range(epochs):
