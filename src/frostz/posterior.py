@@ -8,8 +8,8 @@ parabola peak refinement and edge-failure flags.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, field, fields
+from typing import Literal, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
@@ -88,7 +88,8 @@ class RedshiftPosterior:
         Half 68% interval scaled by :math:`1 + z_{50}`:
         :math:`(z_{84} - z_{16}) / [2(1 + z_{50})]`.
     odds : ndarray of shape ``(n_obj,)``
-        Posterior probability mass within :math:`z_{50} \\pm w (1 + z_{50})` (default :math:`w = 0.06`).
+        Posterior probability mass within :math:`z_{50} \\pm w (1 + z_{50})` (default :math:`w = 0.06`),
+        or around the peak of :math:`P(z)` with ``summary="grid"``.
     m15 : ndarray of shape ``(n_obj,)``
         Posterior probability mass within the outlier window :math:`z_{50} \\pm 0.15(1 + z_{50})`.
     lnl_max : ndarray of shape ``(n_obj,)``
@@ -98,6 +99,17 @@ class RedshiftPosterior:
     template_posteriors : ndarray of shape ``(n_obj, n_templates)``, optional
         Posterior probability :math:`P(k \\mid f)` of each template marginalised over :math:`z`,
         populated when ``fit(..., return_template_posteriors=True)``.
+    averages : dict of str to ndarray of shape ``(n_obj,)``
+        Posterior mean of each per-template quantity in :attr:`ModelGrid.averages`.
+    chi2_min : ndarray of shape ``(n_obj,)``, optional
+        :math:`-2 \\ln L_k(z)` of the best template at its best redshift, before the prior.
+        Close to :math:`\\chi^2` of the best fit.
+    z_draw : ndarray of shape ``(n_obj,)``, optional
+        One random draw from each :math:`P(z \\mid f)`, with ``fit(..., seed=...)``. The
+        histogram of the draws estimates :math:`n(z)`; that of ``z50`` does not.
+
+    With a magnitude prior, ``ln_like`` and ``pdf`` include it. Both are ``None`` with
+    ``fit(..., keep_pdf=False)``.
     """
 
     z_grid: NDArray[np.float64]
@@ -113,9 +125,40 @@ class RedshiftPosterior:
     lnl_max: NDArray[np.float64]
     fail: NDArray[np.bool_]
     template_posteriors: NDArray[np.float64] | None = None
+    averages: dict[str, NDArray[np.float64]] = field(default_factory=dict)
+    chi2_min: NDArray[np.float64] | None = None
+    z_draw: NDArray[np.float64] | None = None
 
     def __len__(self) -> int:
         return len(self.z50)
+
+    @classmethod
+    def assemble(
+        cls, parts: Sequence["RedshiftPosterior"], rows: NDArray[np.int64], n_obj: int
+    ) -> "RedshiftPosterior":
+        """Join batches and put them on ``rows`` of ``n_obj``. The other rows are NaN and ``fail``."""
+
+        def place(values, empty=np.nan):
+            if values[0] is None:
+                return None
+            joined = np.concatenate(values)
+            if len(rows) == n_obj:
+                return joined
+            out = np.full((n_obj, *joined.shape[1:]), empty, dtype=joined.dtype)
+            out[rows] = joined
+            return out
+
+        columns = {
+            f.name: place([getattr(p, f.name) for p in parts])
+            for f in fields(cls)
+            if f.name not in ("z_grid", "fail", "averages")
+        }
+        return cls(
+            z_grid=parts[0].z_grid,
+            fail=place([p.fail for p in parts], empty=True),
+            averages={name: place([p.averages[name] for p in parts]) for name in parts[0].averages},
+            **columns,
+        )
 
 
 def summarise_posterior(
@@ -127,6 +170,8 @@ def summarise_posterior(
     edge: Literal["high", "both", "none"] = "high",
     chunk: int = 4000,
     template_posteriors: NDArray[np.float64] | None = None,
+    summary: Literal["spline", "grid"] = "spline",
+    draw: NDArray[np.float64] | None = None,
 ) -> RedshiftPosterior:
     """Compute normalised :math:`P(z \\mid f)` and summary statistics from ``ln_like``.
 
@@ -135,7 +180,7 @@ def summarise_posterior(
     ln_like : ndarray of shape ``(n_obj, n_z)``
     z_grid : ndarray of shape ``(n_z,)``
     odds_window : float
-        Half-width of the ``odds`` window in units of :math:`1 + z_{50}` (default ``0.06``).
+        Half-width of the ``odds`` window in units of :math:`1 + z` (default ``0.06``).
     zoom : int
         Cubic-spline refinement factor in :math:`\\ln(1 + z)` (default ``8``).
     edge : ``"high"``, ``"both"``, or ``"none"``
@@ -143,92 +188,124 @@ def summarise_posterior(
         only the upper redshift edge; ``"both"`` matches EAZY; ``"none"`` keeps all.
     chunk : int
         Batch size for spline evaluation.
+    summary : ``"spline"`` or ``"grid"``
+        ``"spline"`` (default) refines :math:`P(z)` between the nodes, for posteriors about
+        as narrow as the grid spacing; ``odds`` is the probability around ``z50``.
+        ``"grid"`` interpolates the cumulative probability of the nodes, for posteriors
+        that span many of them, as with broad bands; ``odds`` is the probability around
+        the highest node. It is several times faster.
+    draw : ndarray of shape ``(n_obj,)``, optional
+        Uniform random numbers in ``[0, 1)``. Fills ``z_draw`` with that quantile of each posterior.
     """
-    lnl = np.atleast_2d(np.asarray(ln_like, dtype=np.float64))
     z = np.asarray(z_grid, dtype=np.float64)
-    lnl_clean = np.clip(np.nan_to_num(lnl, nan=-1e20, neginf=-1e20, posinf=-1e20), -1e20, None)
+    lnl = np.atleast_2d(np.asarray(ln_like, dtype=np.float64))
+    empty = ~np.isfinite(lnl).any(axis=1)  # no redshift is possible, so none may be reported
+    lnl = np.clip(np.nan_to_num(lnl, nan=-1e20, neginf=-1e20, posinf=-1e20), -1e20, None)
+    if summary not in ("spline", "grid"):
+        raise ValueError(f"summary must be 'spline' or 'grid', got {summary!r}.")
 
-    zml, fail = parabola_peak(lnl_clean, z)
-    imax = np.argmax(lnl_clean, axis=1)
-    if edge == "high":
-        low = imax == 0
-        fail = fail & ~low
-        zml = np.where(low, z[0], zml)
-    elif edge == "none":
-        low = imax == 0
-        high = imax == len(z) - 1
-        fail = np.zeros(len(lnl_clean), dtype=bool)
-        zml = np.where(low, z[0], np.where(high, z[-1], zml))
-    elif edge != "both":
-        raise ValueError(f"edge must be 'high', 'both', or 'none', got {edge!r}.")
+    z_ml, fail = _peak_and_edge(lnl, z, edge)
+    z_ml, fail = np.where(empty, -1.0, z_ml), fail | empty
+    pdf = np.exp(np.maximum(lnl - np.max(lnl, axis=1, keepdims=True), -700.0))
+    pdf /= np.maximum(pdf @ trap_weights(z), 1e-300)[:, None]
 
-    # Normalised PDF on the raw grid
-    t_raw = trap_weights(z)
-    shifted = lnl_clean - np.max(lnl_clean, axis=1, keepdims=True)
-    p_raw = np.exp(np.maximum(shifted, -700.0))
-    p_raw /= np.maximum(p_raw @ t_raw, 1e-300)[:, None]
-
-    n_obj = len(lnl_clean)
-    z50 = np.empty(n_obj, dtype=np.float64)
-    z16 = np.empty(n_obj, dtype=np.float64)
-    z84 = np.empty(n_obj, dtype=np.float64)
-    odds = np.empty(n_obj, dtype=np.float64)
-    m15 = np.empty(n_obj, dtype=np.float64)
-
-    for a in range(0, n_obj, chunk):
-        b = min(a + chunk, n_obj)
-        L = lnl_clean[a:b]
-        L = np.maximum(L - np.max(L, axis=1, keepdims=True), -2000.0)
-        Lz, zf = _zoom_lnl(L, z, zoom) if zoom > 1 else (L, z)
-        p = np.exp(np.maximum(Lz - np.max(Lz, axis=1, keepdims=True), -700.0))
-        tf = trap_weights(zf)
-        p /= np.maximum(p @ tf, 1e-300)[:, None]
-        seg = 0.5 * (p[:, 1:] + p[:, :-1]) * np.diff(zf)
-        cdf = np.concatenate([np.zeros((len(p), 1)), np.cumsum(seg, axis=1)], axis=1)
-        cdf /= np.maximum(cdf[:, -1:], 1e-300)
-
-        rows = np.arange(len(p))
-
-        def _quantile(v: float) -> NDArray[np.float64]:
-            j = np.clip(np.sum(cdf < v, axis=1) - 1, 0, len(zf) - 2)
-            c0, c1 = cdf[rows, j], cdf[rows, j + 1]
-            return zf[j] + (v - c0) / np.maximum(c1 - c0, 1e-300) * (zf[j + 1] - zf[j])
-
-        q16, q50, q84 = _quantile(0.16), _quantile(0.50), _quantile(0.84)
-        w_odds = odds_window * (1.0 + q50)
-        in_odds = (zf[None, :] >= (q50 - w_odds)[:, None]) & (zf[None, :] <= (q50 + w_odds)[:, None])
-        w_15 = 0.15 * (1.0 + q50)
-        in_15 = (zf[None, :] >= (q50 - w_15)[:, None]) & (zf[None, :] <= (q50 + w_15)[:, None])
-
-        z16[a:b], z50[a:b], z84[a:b] = q16, q50, q84
-        odds[a:b] = (p * in_odds) @ tf
-        m15[a:b] = (p * in_15) @ tf
-
-    sigma_z = (z84 - z16) / (2.0 * (1.0 + z50))
-    lnl_max = np.max(lnl_clean, axis=1)
-
-    z50 = np.where(fail, np.nan, z50)
-    z16 = np.where(fail, np.nan, z16)
-    z84 = np.where(fail, np.nan, z84)
-    sigma_z = np.where(fail, np.nan, sigma_z)
-    odds = np.where(fail, np.nan, odds)
-    m15 = np.where(fail, np.nan, m15)
+    parts = []
+    for start in range(0, max(len(lnl), 1), chunk):
+        rows = slice(start, start + chunk)
+        u = None if draw is None else draw[rows]
+        if summary == "grid":
+            parts.append(_grid_summary(pdf[rows], z, odds_window, u))
+        else:
+            parts.append(_spline_summary(lnl[rows], z, odds_window, zoom, u))
+    columns = {name: np.concatenate([p[name] for p in parts]) for name in parts[0]}
+    columns["sigma_z"] = (columns["z84"] - columns["z16"]) / (2.0 * (1.0 + columns["z50"]))
+    for values in columns.values():
+        values[fail] = np.nan
 
     return RedshiftPosterior(
         z_grid=z,
-        ln_like=lnl_clean,
-        pdf=p_raw,
-        z50=z50,
-        z16=z16,
-        z84=z84,
-        z_ml=zml,
-        sigma_z=sigma_z,
-        odds=odds,
-        m15=m15,
-        lnl_max=lnl_max,
+        ln_like=lnl,
+        pdf=pdf,
+        z_ml=z_ml,
+        lnl_max=np.max(lnl, axis=1),
         fail=fail,
         template_posteriors=template_posteriors,
+        **columns,
     )
+
+
+def _peak_and_edge(lnl, z, edge):
+    """Refined peak of each posterior, and whether it lies on a grid edge that counts as failure."""
+    z_ml, fail = parabola_peak(lnl, z)
+    peak = np.argmax(lnl, axis=1)
+    if edge == "both":
+        return z_ml, fail
+    low = peak == 0
+    if edge == "high":
+        return np.where(low, z[0], z_ml), fail & ~low
+    if edge == "none":
+        high = peak == len(z) - 1
+        return np.where(low, z[0], np.where(high, z[-1], z_ml)), np.zeros(len(lnl), dtype=bool)
+    raise ValueError(f"edge must be 'high', 'both', or 'none', got {edge!r}.")
+
+
+def _spline_summary(lnl, z, odds_window, zoom, draw):
+    """Percentiles, odds and m15 from a cubic spline of ``ln P(z)``."""
+    lnl = np.maximum(lnl - np.max(lnl, axis=1, keepdims=True), -2000.0)
+    fine, zf = _zoom_lnl(lnl, z, zoom) if zoom > 1 else (lnl, z)
+    p = np.exp(np.maximum(fine - np.max(fine, axis=1, keepdims=True), -700.0))
+    tf = trap_weights(zf)
+    p /= np.maximum(p @ tf, 1e-300)[:, None]
+    seg = 0.5 * (p[:, 1:] + p[:, :-1]) * np.diff(zf)
+    cdf = np.concatenate([np.zeros((len(p), 1)), np.cumsum(seg, axis=1)], axis=1)
+    cdf /= np.maximum(cdf[:, -1:], 1e-300)
+    rows = np.arange(len(p))
+
+    def quantile(v):
+        j = np.clip(np.sum(cdf < np.reshape(v, (-1, 1)), axis=1) - 1, 0, len(zf) - 2)
+        c0, c1 = cdf[rows, j], cdf[rows, j + 1]
+        return zf[j] + (v - c0) / np.maximum(c1 - c0, 1e-300) * (zf[j + 1] - zf[j])
+
+    def probability_near(centre, half_width):
+        width = half_width * (1.0 + centre)
+        near = (zf >= (centre - width)[:, None]) & (zf <= (centre + width)[:, None])
+        return (p * near) @ tf
+
+    z50 = quantile(0.50)
+    out = dict(
+        z50=z50, z16=quantile(0.16), z84=quantile(0.84),
+        odds=probability_near(z50, odds_window), m15=probability_near(z50, 0.15),
+    )
+    if draw is not None:
+        out["z_draw"] = quantile(draw)
+    return out
+
+
+def _grid_summary(pdf, z, odds_window, draw):
+    """Percentiles, odds and m15 from the probability of each grid cell."""
+    p = pdf * trap_weights(z)
+    p /= p.sum(axis=1, keepdims=True)
+    cdf = np.cumsum(p, axis=1) - 0.5 * p  # up to the middle of each cell, where its node is
+    rows = np.arange(len(p))
+
+    def quantile(q):
+        q = np.broadcast_to(q, len(p))
+        j = np.clip(np.sum(cdf <= q[:, None], axis=1) - 1, 0, len(z) - 2)
+        c0, c1 = cdf[rows, j], cdf[rows, j + 1]
+        step = np.clip((q - c0) / np.maximum(c1 - c0, 1e-300), 0.0, 1.0)
+        return z[j] + step * (z[j + 1] - z[j])
+
+    def probability_near(centre, half_width):
+        return np.sum(p * (np.abs(z - centre[:, None]) <= half_width * (1.0 + centre[:, None])), axis=1)
+
+    z50 = quantile(0.50)
+    out = dict(
+        z50=z50, z16=quantile(0.16), z84=quantile(0.84),
+        odds=probability_near(z[np.argmax(pdf, axis=1)], odds_window), m15=probability_near(z50, 0.15),
+    )
+    if draw is not None:
+        out["z_draw"] = quantile(draw)
+    return out
 
 
 def score_redshifts(

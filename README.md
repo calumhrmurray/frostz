@@ -82,17 +82,40 @@ $$
 
 The generative term keeps the $T_k$ real spectra rather than letting them become arbitrary features that only separate redshifts, and smoothness priors keep $a_0$, $a_k$, and $M_\ell$ near the base templates where data say nothing.
 
+### 5. A prior that depends on magnitude
+
+With a few broad bands the colours alone often allow two redshifts, and how bright the galaxy is helps to choose. `frostz` can replace the flat prior and the weights $w_k$ with a prior on redshift and template given the magnitude $m$ in one reference band:
+
+$$
+P(z, k \mid m) = P(g \mid m)\, P(z \mid g, m)\, w_{k \mid g}, \qquad P(z \mid g, m) \propto z^{\alpha_g} \exp\left[-\left(\frac{z}{z_g(m)}\right)^{\beta_g}\right] \tag{7}
+$$
+
+Here $g$ is the group of template $k$; templates are sorted into groups by rest-frame colour. The fraction of galaxies in each group and the typical redshift $z_g$ both change with magnitude. This prior is learnt after everything else, with the likelihood held fixed. Several priors, each learnt from its own sample, can be mixed.
+
+The prior is optional, and it works together with the modes.
+
+### 6. Averages over the posterior
+
+The fit knows the probability of every template at every redshift. If you know some quantity for each template at each redshift, such as a rest-frame colour, `frostz` returns its mean over the posterior of each galaxy:
+
+$$
+\langle q \rangle = \frac{\int dz \sum_k P(z, k \mid f)\, q_k(z)}{\int dz \sum_k P(z, k \mid f)} \tag{8}
+$$
+
 ---
 
 ## Installation
 
-Pure `numpy` + `scipy` core (PyTorch is only needed for training):
+Fitting needs only `numpy` and `scipy`. The rest is optional:
 
 ```bash
 pip install -e .
-pip install -e ".[plot]"    # diagnostic plots
-pip install -e ".[train]"   # PyTorch for Eq. (6) training
-pip install -e ".[all]"     # everything, including pytest
+pip install -e ".[numba]"     # faster fits on a CPU
+pip install -e ".[jax]"       # fits on a GPU
+pip install -e ".[train]"     # JAX for Eq. (6) training
+pip install -e ".[library]"   # astropy, to read the public templates
+pip install -e ".[plot]"      # diagnostic plots
+pip install -e ".[all]"       # everything, including pytest
 ```
 
 ---
@@ -106,6 +129,34 @@ frostz demo --plot demo.png
 # or the full 3-panel comparison:
 python examples/quickstart.py
 ```
+
+### Fit a table of fluxes
+
+With a saved model, a table of fluxes is all you need. `flux` and `error` have one row per galaxy and one column per band, in the order of `model.names`. Fluxes are per unit frequency ($f_\nu$, for instance microjansky), and `frostz` takes the variance, not the error:
+
+```python
+import frostz
+
+model = frostz.ModelGrid.load("my_model.npz")
+post = frostz.fit(flux, error**2, model, mag=mag, summary="grid")
+
+post.z50, post.z16, post.z84   # median redshift and 68% interval
+post.odds                      # probability within 0.06 (1 + z) of the peak
+post.chi2_min                  # chi-squared of the best template
+post.averages["slope"]         # Eq. (8), for each quantity saved with the model
+```
+
+- `mag` is the magnitude in the band the prior was trained on. Leave it out if the model has no magnitude prior.
+- Mark a missing band with a NaN flux, or pass `ok`, a table of True and False. Values such as -99 or 99 are read as measurements, so replace them first.
+- If your errors are negative for bad measurements, mask those with `ok`, since squaring hides the sign. If your fluxes are single-precision and tiny, as in cgs units, convert them to double precision before squaring the errors.
+- If `chi2_min` is in the hundreds for most galaxies, check the units of the fluxes and the order of the bands. It does not reveal errors passed in place of variances.
+- `summary="grid"` suits broad bands. Leave it out for spectrophotometry, whose peaks are narrower than the redshift grid; `odds` is then taken around the median instead of the peak.
+- `engine="numba"` or `engine="jax"` gives the same redshifts faster.
+- `post.fail` marks galaxies that could not be fitted, and those whose posterior peaks at the highest redshift of the grid. `edge="both"` checks the lowest redshift too.
+
+`python examples/broad_bands.py` makes `my_model.npz` from synthetic galaxies in six bands, and is the place to start if you want to train a model of your own.
+
+From the command line, `frostz fit --bank my_model.npz --data table.npz --out redshifts.npz --summary grid` does the same for a file that holds `flux`, `variance` and `mag`.
 
 ### Python API
 
@@ -151,7 +202,7 @@ bank.modes = modes
 bank.mode_widths = widths
 ```
 
-Jointly train corrections, zero points, error floors, weights, and modes via Eq. (6) (`pip install frostz[train]`):
+Jointly train corrections, zero points, error floors, weights, and modes via Eq. (6) (`pip install -e ".[train]"`):
 
 ```python
 cfg = frostz.TrainConfig(epochs=10, learn_modes=True, learn_mode_widths=True)
@@ -159,6 +210,53 @@ trained_bank, history = frostz.train_bank(
     bank, filters, flux_train, var_train, z_spec_train, config=cfg
 )
 ```
+
+Pass the magnitudes as well, `mag=mag_train`, and the prior of Eq. (7) is learnt too. `frostz.training_weights` makes a spectroscopic sample count like the galaxies you want to fit.
+
+Training gives a `TemplateBank`, which holds spectra. Tabulate it once for your filters and redshifts, and save the result:
+
+```python
+z_grid = frostz.log_zgrid(z_min=0.005, z_max=2.0, dlnz=0.01)
+trained_bank.grid(filters, z_grid).save("my_model.npz")
+```
+
+### Your own templates and filters
+
+A bank starts from any library of rest-frame spectra in $f_\nu$, with wavelengths in microns, and a filter is a transmission curve, also in microns:
+
+```python
+filters = frostz.FilterBank([
+    frostz.Filter(wave_g_um, transmission_g, name="g"),
+    frostz.Filter(wave_r_um, transmission_r, name="r"),
+])
+bank = frostz.TemplateBank.from_templates(wave_um, templates, n_channels=2)
+```
+
+The templates should reach every filter at every redshift you fit. `frostz` warns if one is out of reach at the lowest redshift.
+
+### Broad bands from public templates
+
+You can start from public templates and filter curves. Both are downloaded once and kept in the folder you name:
+
+```python
+from frostz.library import fsps_templates, svo_filters
+
+filters = svo_filters(["SLOAN/SDSS.g", "SLOAN/SDSS.r", "SLOAN/SDSS.i"], "cache")
+wave_um, templates = fsps_templates("cache")  # 0.09 to 1.2 um
+bank = frostz.TemplateBank.from_templates(
+    wave_um, templates, n_channels=3, error_floor_flux="own"
+)
+```
+
+`error_floor_flux="own"` makes the error floor a fraction of each band's own flux. The default uses a median over neighbouring channels, which is meant for spectrophotometry. Train the bank before you use it: the public templates have a floor and zero points that nobody has fitted.
+
+---
+
+## Credits
+
+`frostz` was written by Calum Murray. Cail Daley first wrote the magnitude prior, the averages over the posterior, the `numba` and `jax` engines, the training weights and the public template library, for the photometric redshifts of [ShapePipe](https://github.com/CosmoStat/shapepipe), whose license is in [LICENSE-ShapePipe](LICENSE-ShapePipe).
+
+The public templates are the FSPS models distributed with [EAZY](https://github.com/gbrammer/eazy-photoz), and the filter curves come from the [SVO Filter Profile Service](https://svo2.cab.inta-csic.es/theory/fps/). Please cite them if you use them.
 
 ---
 

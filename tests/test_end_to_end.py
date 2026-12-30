@@ -80,8 +80,8 @@ def test_cli_demo_smoke(capsys: pytest.CaptureFixture[str]) -> None:
     assert "sigma_NMAD" in captured
 
 
-def test_optional_torch_training() -> None:
-    pytest.importorskip("torch")
+def test_optional_training() -> None:
+    pytest.importorskip("jax")
     cat = make_synthetic_catalogue(n_galaxies=40, n_templates=10, n_spec_channels=24, with_modes=True, seed=21)
     z_grid = log_zgrid(z_min=0.01, z_max=0.80, dlnz=0.02)
     cfg = TrainConfig(epochs=3, batch_size=20, lr=5e-3, learn_modes=True, learn_mode_widths=True, seed=0)

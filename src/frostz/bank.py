@@ -22,7 +22,9 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from .basis import hat_basis
-from .response import FilterBank
+from .grid import ModelGrid
+from .prior import MagnitudePrior, prior_from_arrays, prior_to_arrays
+from .response import FilterBank, log_zgrid
 
 
 def _normalize_templates(wave_um: NDArray[np.float64], T0: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -72,6 +74,15 @@ class TemplateBank:
         primary group (which carries the rest-frame modes). Additional groups (e.g.
         broad-band optical ``griz``) get their own marginalised amplitude so only their
         colours enter the fit. Defaults to a single group containing all channels.
+    log_error_scale : ndarray of shape ``(n_channels,)``, optional
+        Log factor that multiplies the measured errors of each channel. Defaults to zeros.
+    error_floor_flux : ``"smooth"`` or ``"own"``
+        Flux the error floor is a fraction of. ``"smooth"`` (default) is a running median
+        over neighbouring channels, for spectrophotometry. ``"own"`` is each channel's own
+        flux where positive, for a few broad bands.
+    prior : MagnitudePrior, optional
+        Prior in redshift and template given a magnitude. Without one, the prior is flat
+        in redshift with weights ``log_weights``.
     """
 
     wave_um: NDArray[np.float64]
@@ -87,6 +98,9 @@ class TemplateBank:
     modes: NDArray[np.float64] | None = None
     mode_widths: NDArray[np.float64] | None = None
     channel_groups: tuple[NDArray[np.int64], ...] | None = None
+    log_error_scale: NDArray[np.float64] | None = None
+    error_floor_flux: str = "smooth"
+    prior: MagnitudePrior | None = None
     _H: NDArray[np.float64] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -145,6 +159,11 @@ class TemplateBank:
             if self.log_error_floor is None
             else np.asarray(self.log_error_floor, dtype=np.float64)
         )
+        self.log_error_scale = (
+            np.zeros(self.n_channels, dtype=np.float64)
+            if self.log_error_scale is None
+            else np.asarray(self.log_error_scale, dtype=np.float64)
+        )
 
         if self.modes is None:
             self.modes = np.zeros((0, n_lam), dtype=np.float64)
@@ -180,6 +199,10 @@ class TemplateBank:
             raise ValueError(f"log_zp shape {self.log_zp.shape} != ({self.n_channels},).")
         if self.log_error_floor.shape != (self.n_channels,):
             raise ValueError(f"log_error_floor shape {self.log_error_floor.shape} != ({self.n_channels},).")
+        if self.log_error_scale.shape != (self.n_channels,):
+            raise ValueError(f"log_error_scale shape {self.log_error_scale.shape} != ({self.n_channels},).")
+        if self.prior is not None and len(self.prior.group) != K:
+            raise ValueError(f"The prior is for {len(self.prior.group)} templates, the bank has {K}.")
         for g in self.channel_groups:
             if g.ndim != 1 or len(g) == 0 or np.any(g < 0) or np.any(g >= self.n_channels):
                 raise ValueError(f"Invalid channel group indices: {g}.")
@@ -195,6 +218,7 @@ class TemplateBank:
         error_floor: float = 0.03,
         channel_groups: Sequence[ArrayLike] | None = None,
         knot_step: float = 0.01,
+        error_floor_flux: str = "smooth",
     ) -> "TemplateBank":
         """Create an untrained :class:`TemplateBank` from base rest-frame spectra."""
         w = np.asarray(wave_um, dtype=np.float64)
@@ -209,6 +233,7 @@ class TemplateBank:
             log_error_floor=np.full(n_channels, np.log(error_floor), dtype=np.float64),
             channel_groups=groups,
             knot_step=knot_step,
+            error_floor_flux=error_floor_flux,
         )
 
     @property
@@ -228,6 +253,11 @@ class TemplateBank:
     def error_floor(self) -> NDArray[np.float64]:
         """Fractional error floor per channel :math:`s_j`."""
         return np.exp(self.log_error_floor)
+
+    @property
+    def error_scale(self) -> NDArray[np.float64]:
+        """Factor on the measured errors of each channel."""
+        return np.exp(self.log_error_scale)
 
     @property
     def weights(self) -> NDArray[np.float64]:
@@ -303,6 +333,51 @@ class TemplateBank:
         mask[self.channel_groups[0]] = 1.0
         return raw * (self.zp * mask)[None, :, None]
 
+    def grid(
+        self,
+        filters: FilterBank,
+        z_grid: ArrayLike | None = None,
+        *,
+        averages: dict[str, ArrayLike] | None = None,
+        response: NDArray[np.floating] | None = None,
+        igm: bool = False,
+    ) -> ModelGrid:
+        """Tabulate everything :func:`frostz.fit` needs on a redshift grid.
+
+        Parameters
+        ----------
+        filters : FilterBank
+            Channel transmission curves, in the order of the fluxes to be fitted.
+        z_grid : array-like, optional
+            Redshift grid. Defaults to :func:`frostz.log_zgrid`.
+        averages : dict, optional
+            Quantities to average over each galaxy's posterior: one value per template, or
+            an array ``(n_z, n_templates)``.
+        response : ndarray, optional
+            Precomputed :meth:`FilterBank.response_tensor`, used in place of ``filters``.
+        igm : bool
+            Absorb the light blueward of Lyman alpha (Madau 1995). Matters above ``z = 2``.
+        """
+        z = log_zgrid() if z_grid is None else np.asarray(z_grid, dtype=np.float64)
+        if filters.n_channels != self.n_channels:
+            raise ValueError(f"filters has {filters.n_channels} channels, but bank expects {self.n_channels}.")
+        if igm and response is None:
+            response = filters.response_tensor(self.wave_um, z, igm=True, dtype=np.float64)
+        return ModelGrid(
+            z_grid=z,
+            flux=self.model_fluxes(filters, z, response=response),
+            names=filters.names,
+            log_weights=self.log_weights_normalized,
+            error_floor=self.error_floor,
+            error_scale=self.error_scale,
+            error_floor_flux=self.error_floor_flux,
+            channel_groups=self.channel_groups,
+            mode_flux=self.mode_fluxes(filters, z, response=response),
+            mode_widths=self.mode_widths,
+            prior=self.prior,
+            averages=dict(averages or {}),
+        )
+
     def save(self, path: str | Path) -> None:
         """Save all bank parameters to a compressed ``.npz`` archive."""
         group_lengths = np.array([len(g) for g in self.channel_groups], dtype=np.int64)
@@ -323,12 +398,17 @@ class TemplateBank:
             mode_widths=self.mode_widths,
             group_lengths=group_lengths,
             group_flat=group_flat,
+            log_error_scale=self.log_error_scale,
+            error_floor_flux=np.array(self.error_floor_flux),
+            **({} if self.prior is None else prior_to_arrays(self.prior)),
         )
 
     @classmethod
     def load(cls, path: str | Path) -> "TemplateBank":
         """Load a :class:`TemplateBank` from a ``.npz`` archive saved by :meth:`save`."""
         with np.load(path) as z:
+            if "base_templates" not in z:
+                raise ValueError(f"{path} is not a saved TemplateBank. A saved ModelGrid loads with ModelGrid.load.")
             lengths = z["group_lengths"].astype(np.int64)
             flat = z["group_flat"].astype(np.int64)
             offsets = np.concatenate([[0], np.cumsum(lengths)])
@@ -347,4 +427,7 @@ class TemplateBank:
                 modes=z["modes"],
                 mode_widths=z["mode_widths"],
                 channel_groups=groups,
+                log_error_scale=z["log_error_scale"] if "log_error_scale" in z else None,
+                error_floor_flux=str(z["error_floor_flux"]) if "error_floor_flux" in z else "smooth",
+                prior=prior_from_arrays(z),
             )
