@@ -114,6 +114,13 @@ def test_igm_absorbs_blueward_of_lyman_alpha_only() -> None:
     np.testing.assert_allclose(out[0], 1.0, atol=1e-6)
     assert out[1, 0] < 1e-6 and 0.3 < out[1, 1] < 0.9 and abs(out[1, 2] - 1) < 1e-6
     assert out[2, 1] < 0.2
+    # The same for spectra that start at the Lyman limit, as those of frostz.library do.
+    wave = np.geomspace(0.0912, 1.0, 600)
+    short = bands.integrate(wave, np.ones_like(wave), np.array([0.5, 2.8, 3.0, 3.1, 3.4]), igm=True)[1:, 0]
+    fine = np.geomspace(0.30, 0.38, 200001)
+    for z, band in zip((2.8, 3.0, 3.1, 3.4), short):
+        exact = np.trapezoid(frostz.response.igm_transmission(fine, z) / fine, fine) / np.log(0.38 / 0.30)
+        np.testing.assert_allclose(band[0], exact, rtol=2e-3, atol=1e-6)
 
 
 def test_silent_mistakes_are_warned_about() -> None:

@@ -283,6 +283,16 @@ class FilterBank:
             wave_ext = wave
             F_ext = F
 
+        if igm:
+            # The absorption has steps. A node on either side keeps the straight lines between nodes off them.
+            steps = np.array([1216.0, 1026.0, 973.0, 950.0, 912.0]) * 1e-4
+            steps = np.concatenate([steps * (1 - 1e-7), steps * (1 + 1e-7)])
+            nodes = np.union1d(wave_ext, steps[(steps > wave_ext[0]) & (steps < wave_ext[-1])])
+            left = np.clip(np.searchsorted(wave_ext, nodes, side="right") - 1, 0, len(wave_ext) - 2)
+            share = (nodes - wave_ext[left]) / (wave_ext[left + 1] - wave_ext[left])
+            F_ext = F_ext[:, left] * (1 - share) + F_ext[:, left + 1] * share
+            wave_ext = nodes
+
         out = np.empty((len(zg), F.shape[0], self.n_channels), dtype=np.float64)
         for s in range(0, F.shape[0], chunk):
             T = F_ext[s : s + chunk]
