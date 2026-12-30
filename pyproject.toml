@@ -30,6 +30,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+numba = ["numba>=0.59"]
+jax = ["jax>=0.4.30"]
 train = ["torch>=2.0"]
 plot = ["matplotlib>=3.7"]
 dev = ["pytest>=7.0", "matplotlib>=3.7"]
