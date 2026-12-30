@@ -33,6 +33,7 @@ dependencies = [
 numba = ["numba>=0.59"]
 jax = ["jax>=0.4.30"]
 train = ["jax>=0.4.30"]
+library = ["astropy>=5.0"]
 plot = ["matplotlib>=3.7"]
 dev = ["pytest>=7.0", "matplotlib>=3.7"]
 all = ["numba>=0.59", "jax>=0.4.30", "matplotlib>=3.7", "pytest>=7.0"]
