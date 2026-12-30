@@ -103,6 +103,8 @@ def test_training_weights_flatten_and_match() -> None:
     target = np.clip(rng.normal(21.0, 0.5, 5000), 17, 23)
     matched = frostz.training_weights(z, mag, target_mag=target, mag_step=0.25)
     assert abs(np.average(mag, weights=matched) - target.mean()) < 0.1
+    same = np.full(len(z), 21.5)  # one magnitude for all leaves only the redshifts to weight
+    np.testing.assert_allclose(frostz.training_weights(z, same, target_mag=same), frostz.training_weights(z))
 
 
 def test_igm_absorbs_blueward_of_lyman_alpha_only() -> None:

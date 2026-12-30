@@ -222,9 +222,9 @@ def training_weights(
     target = np.asarray(target_mag, dtype=np.float64)
     count = np.ones(len(target)) if target_weights is None else np.asarray(target_weights, dtype=np.float64)
     good = np.isfinite(target) & (count > 0)
-    low = min(mag.min(), target[good].min())
-    edges = np.arange(low, max(mag.max(), target[good].max()) + mag_step, mag_step)
-    edges[-1] = np.inf
+    low, high = min(mag.min(), target[good].min()), max(mag.max(), target[good].max())
+    n_bins = max(1, int(np.ceil((high - low) / mag_step)))
+    edges = np.append(low + mag_step * np.arange(n_bins), np.inf)
     have = np.histogram(mag, edges, weights=weights)[0] / weights.sum()
     want = np.histogram(target[good], edges, weights=count[good])[0] / count[good].sum()
     ratio = (want / np.maximum(have, 1e-6))[np.digitize(mag, edges) - 1]
