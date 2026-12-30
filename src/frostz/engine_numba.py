@@ -21,6 +21,18 @@ BATCH = 1024
 # Reordering of sums, which the compiler needs to vectorise them. Not where infinities occur.
 FAST = {"contract", "nsz", "reassoc", "nnan", "ninf"}
 
+
+def _can_cache() -> bool:
+    """Whether numba finds a directory to keep compiled code in. A read-only container may have none."""
+    try:
+        njit(cache=True)(_can_cache)
+    except RuntimeError:
+        return False
+    return True
+
+
+CACHE = _can_cache()
+
 # Stands for the log of zero.
 LOWEST = -1e29
 
@@ -72,14 +84,14 @@ def tables(grid: ModelGrid) -> dict:
     )
 
 
-@njit(cache=True, fastmath=FAST)
+@njit(cache=CACHE, fastmath=FAST)
 def _add_channel(num, den, wf, w, flux):
     for k in range(len(num)):
         num[k] += wf * flux[k]
         den[k] += w * flux[k] * flux[k]
 
 
-@njit(cache=True)
+@njit(cache=CACHE)
 def _integrate_modes(wf, w, scale, L, widths):
     """Integrate the mode amplitudes out (Woodbury) for one galaxy at one redshift.
 
@@ -121,7 +133,7 @@ def _integrate_modes(wf, w, scale, L, widths):
     return corrected, G, shared
 
 
-@njit(cache=True, fastmath=FAST)
+@njit(cache=CACHE, fastmath=FAST)
 def _marginalise_amplitude(num, den, log_like, ratio):
     """Eq. (4): add ``A num - A^2 den / 2`` to ``log_like`` and multiply ``ratio`` by the width in ln A."""
     # Conditional expressions rather than max(), which the compiler does not vectorise.
@@ -139,7 +151,7 @@ def _marginalise_amplitude(num, den, log_like, ratio):
         ratio[k] *= r if r > least else least
 
 
-@njit(cache=True, fastmath=FAST)
+@njit(cache=CACHE, fastmath=FAST)
 def _exp(x, out, powers):
     """``out = exp(x)`` for ``x <= 0`` in single precision, 0 below -87.
 
@@ -162,7 +174,7 @@ def _exp(x, out, powers):
         out[k] *= factor[k]
 
 
-@njit(cache=True, fastmath=FAST)
+@njit(cache=CACHE, fastmath=FAST)
 def _maximum(x):
     top = x[0]
     for k in range(len(x)):
@@ -170,14 +182,14 @@ def _maximum(x):
     return top
 
 
-@njit(cache=True)
+@njit(cache=CACHE)
 def _best_likelihood(log_like, ratio, best):
     for k in range(len(log_like)):
         best = max(best, log_like[k] + math.log(ratio[k]))
     return best
 
 
-@njit(cache=True)
+@njit(cache=CACHE)
 def _channel_sums(wf, w, scale, flux, channels, L, widths, num, den, scratch):
     """Numerator and denominator of the brightness of every template, for one channel group.
 
@@ -205,7 +217,7 @@ def _channel_sums(wf, w, scale, flux, channels, L, widths, num, den, scratch):
     return observed, shared
 
 
-@njit(cache=True)
+@njit(cache=CACHE)
 def _template_prior(log_group, share, group_edges, prior):
     """Fill ``prior`` with each template's weight; returns the log factor left out, per group."""
     n_prior, n_group = log_group.shape
@@ -219,7 +231,7 @@ def _template_prior(log_group, share, group_edges, prior):
     return log_factor
 
 
-@njit(parallel=True, cache=True)
+@njit(parallel=True, cache=CACHE)
 def _kernel(
     wf,
     w,
@@ -315,7 +327,7 @@ def _kernel(
     return ln_pz, ln_like_max, means
 
 
-@njit(cache=True)
+@njit(cache=CACHE)
 def _sum_logs(log_like, ratio, log_group, log_factor, log_share, group_edges, post):
     """The sum over templates by its logarithms, for when the best templates have hardly any weight.
 
@@ -341,14 +353,14 @@ def _sum_logs(log_like, ratio, log_group, log_factor, log_share, group_edges, po
     return top + math.log(total)
 
 
-@njit(cache=True, fastmath=FAST)
+@njit(cache=CACHE, fastmath=FAST)
 def _add_scalar(x, value):
     value = x.dtype.type(value)
     for k in range(len(x)):
         x[k] += value
 
 
-@njit(cache=True, fastmath=FAST)
+@njit(cache=CACHE, fastmath=FAST)
 def _multiply_and_sum(x, ratio, prior, post):
     total = 0.0
     for k in range(len(x)):
@@ -357,19 +369,19 @@ def _multiply_and_sum(x, ratio, prior, post):
     return total
 
 
-@njit(cache=True, fastmath=FAST)
+@njit(cache=CACHE, fastmath=FAST)
 def _axpy(out, factor, x):
     for k in range(len(out)):
         out[k] += factor * x[k]
 
 
-@njit(cache=True, fastmath=FAST)
+@njit(cache=CACHE, fastmath=FAST)
 def _subtract_square(out, x):
     for k in range(len(out)):
         out[k] -= x[k] * x[k]
 
 
-@njit(cache=True, fastmath=FAST)
+@njit(cache=CACHE, fastmath=FAST)
 def _dot(x, y):
     total = 0.0
     for k in range(len(x)):
@@ -377,7 +389,7 @@ def _dot(x, y):
     return total
 
 
-@njit(cache=True)
+@njit(cache=CACHE)
 def _exp_double(x, out):
     for k in range(len(x)):
         out[k] = math.exp(x[k])

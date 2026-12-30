@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import sys
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -228,3 +233,20 @@ def test_jax_multiplies_matrices_in_full_single_precision(monkeypatch) -> None:
     frostz.fit(cat.flux, cat.variance, grid, engine="jax", **kwargs)
     products = [line for line in programs[0].splitlines() if "dot_general" in line]
     assert products and all("precision = [HIGHEST, HIGHEST]" in line for line in products)
+
+
+def test_numba_works_where_nothing_can_be_written(tmp_path) -> None:
+    """As in a read-only container without a home directory."""
+    pytest.importorskip("numba")
+    package = tmp_path / "frostz"
+    shutil.copytree(Path(frostz.__file__).parent, package, ignore=shutil.ignore_patterns("__pycache__"))
+    package.chmod(0o555)
+    if os.access(package, os.W_OK):
+        pytest.skip("this user can write everywhere")
+    env = {k: v for k, v in os.environ.items() if k not in ("NUMBA_CACHE_DIR", "XDG_CACHE_HOME")}
+    env |= dict(PYTHONPATH=str(tmp_path), HOME="/nonexistent", PYTHONDONTWRITEBYTECODE="1")
+    code = "import frostz, frostz.engine_numba as e; print(frostz.__file__, e.CACHE)"
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    package.chmod(0o755)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split() == [str(package / "__init__.py"), "False"]
