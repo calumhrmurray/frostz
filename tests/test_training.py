@@ -137,3 +137,28 @@ def test_training_does_not_depend_on_flux_units() -> None:
     )
     np.testing.assert_allclose(one.log_zp, other.log_zp, atol=2e-4)
     np.testing.assert_allclose(one.a0, other.a0, atol=2e-4)
+
+
+def test_training_multiplies_matrices_in_full_single_precision(monkeypatch) -> None:
+    """In the gradient too. See the test of the same name in test_engines.py."""
+    jax = pytest.importorskip("jax")
+    jit, programs = jax.jit, []
+
+    def spy(function, **kwargs):
+        compiled = jit(function, **kwargs)
+
+        def run(*args):
+            programs.append(compiled.lower(*args).as_text())
+            return compiled(*args)
+
+        return run
+
+    cat = make_synthetic_catalogue(n_galaxies=20, n_templates=12, n_spec_channels=16, seed=3)
+    mag = np.full(20, 21.0)
+    monkeypatch.setattr(jax, "jit", spy)
+    config = frostz.TrainConfig(epochs=1, prior_epochs=1, batch_size=20)
+    frostz.train_bank(cat.bank, cat.filters, cat.flux, cat.variance, cat.z_true, z_grid=Z_GRID, mag=mag, config=config)
+    assert len(programs) == 2  # the bank's, and the prior's
+    for program in programs:
+        products = [line for line in program.splitlines() if "dot_general" in line]
+        assert products and all("precision = [HIGHEST, HIGHEST]" in line for line in products)
