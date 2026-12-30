@@ -53,7 +53,7 @@ def smooth_flux(
         Defaults to all channels.
     """
     f = np.atleast_2d(np.asarray(flux, dtype=np.float64))
-    n_obj, n_ch = f.shape
+    n_ch = f.shape[1]
     mask = np.isfinite(f) if ok is None else (np.asarray(ok, dtype=bool) & np.isfinite(f))
     if primary_channels is None:
         g0 = np.arange(n_ch, dtype=np.int64)
@@ -65,18 +65,13 @@ def smooth_flux(
         return out
 
     x = np.arange(len(g0), dtype=np.float64)
-    win = max(1, min(int(window), len(g0)))
-    for i in range(n_obj):
-        row = f[i, g0]
-        m = mask[i, g0]
-        if not np.any(m):
-            out[i, g0] = 0.0
-            continue
-        if np.all(m):
-            filled = row
-        else:
-            filled = np.interp(x, x[m], row[m])
-        out[i, g0] = np.abs(median_filter(filled, size=win, mode="nearest"))
+    filled = f[:, g0]
+    observed = mask[:, g0]
+    for i in np.flatnonzero(~observed.all(axis=1)):
+        seen = observed[i]
+        filled[i] = np.interp(x, x[seen], filled[i, seen]) if seen.any() else 0.0
+    window = max(1, min(int(window), len(g0)))
+    out[:, g0] = np.abs(median_filter(filled, size=(1, window), mode="nearest"))
     return out
 
 
@@ -91,11 +86,36 @@ def flux_scale(
     mask = np.isfinite(fs) if ok is None else (np.asarray(ok, dtype=bool) & np.isfinite(fs))
     g0 = np.arange(n_ch, dtype=np.int64) if primary_channels is None else np.asarray(primary_channels, dtype=np.int64)
     vals = np.where(mask[:, g0], fs[:, g0], np.nan)
-    with np.errstate(all="ignore"):
-        s = np.nanmedian(vals, axis=1)
+    s = np.full(n_obj, np.nan)
+    seen = np.isfinite(vals).any(axis=1)
+    s[seen] = np.nanmedian(vals[seen], axis=1)
     valid = np.isfinite(s) & (s > 0)
     fallback = float(np.nanmedian(s[valid])) if np.any(valid) else 1.0
     return np.where(valid, s, fallback).astype(np.float64)
+
+
+def floor_flux_and_scale(
+    flux: NDArray[np.float64], variance: NDArray[np.float64], ok: NDArray[np.bool_], primary: NDArray[np.int64], kind: str
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """The flux :math:`\\tilde f_j` that the error floor is a fraction of, and the flux scale :math:`S`.
+
+    ``kind`` is a model's ``error_floor_flux``. With ``"own"``, a galaxy with no positive median
+    flux takes its median error as :math:`S`, so its fit never depends on the other galaxies.
+    """
+    if kind == "smooth":
+        floor_flux = smooth_flux(flux, ok, primary_channels=primary)
+        return floor_flux, flux_scale(floor_flux, ok, primary_channels=primary)
+    floor_flux = np.where(ok, np.maximum(flux, 0.0), 0.0)
+
+    def median(x):
+        out = np.zeros(len(x))
+        seen = ok[:, primary].any(axis=1)
+        out[seen] = np.nanmedian(np.where(ok[seen][:, primary], x[seen][:, primary], np.nan), axis=1)
+        return out
+
+    scale = median(floor_flux)
+    scale = np.where(scale > 0, scale, np.sqrt(median(variance)))
+    return floor_flux, np.where(scale > 0, scale, 1.0)
 
 
 def prepare_diagonal(
@@ -106,12 +126,13 @@ def prepare_diagonal(
     ok: ArrayLike | None = None,
     f_smooth: ArrayLike | None = None,
     primary_channels: Sequence[int] | NDArray[np.int64] | None = None,
+    error_scale: ArrayLike | None = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """Build inverse-variance weights for the diagonal part of Eq. (3).
 
     Returns ``(wf, w, q, logdet_diag)`` where:
 
-    * ``v = variance + (error_floor * f_smooth)**2``
+    * ``v = error_scale**2 * variance + (error_floor * f_smooth)**2``
     * ``w = 1 / v`` on observed channels, ``0`` on masked channels
     * ``wf = w * flux``
     * ``q = sum_j w_j f_j^2``
@@ -130,6 +151,8 @@ def prepare_diagonal(
     else:
         fs = np.atleast_2d(np.asarray(f_smooth, dtype=np.float64))
 
+    if error_scale is not None:
+        var = var * np.asarray(error_scale, dtype=np.float64) ** 2
     v = var + (fs * s[None, :]) ** 2
     v_safe = np.where(mask, np.maximum(v, 1e-30), 1.0)
     w = np.where(mask, 1.0 / v_safe, 0.0)
@@ -138,6 +161,63 @@ def prepare_diagonal(
     q = np.sum(wf * f_clean, axis=1)
     logdet_diag = np.sum(np.where(mask, np.log(v_safe), 0.0), axis=1)
     return wf, w, q, logdet_diag
+
+
+def _amplitude_term(
+    num: NDArray[np.float64], den: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """Eq. (4) for one amplitude: the best brightness, and ``ln r`` for its width in ``ln A``."""
+    den = np.maximum(den, 1e-30)
+    sigma = 1.0 / np.sqrt(den)
+    best = np.maximum(num / den, sigma)
+    return best * num - 0.5 * best * best * den + np.log(np.clip(sigma / best, 1e-5, 1.0))
+
+
+def template_log_likelihood(
+    Phi: NDArray[np.float64],
+    wf: NDArray[np.float64],
+    w: NDArray[np.float64],
+    q: NDArray[np.float64],
+    channel_groups: Sequence[NDArray[np.int64]],
+    mode_fluxes: NDArray[np.float64] | None = None,
+    mode_widths: NDArray[np.float64] | None = None,
+    scales: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """``ln L_k(z)`` of Eq. (4) for every redshift, galaxy and template, shape ``(n_z, n_obj, K)``.
+
+    Arguments as in :func:`evaluate_log_likelihood`. The determinant of the diagonal part
+    of the covariance is left out: it is the same at every redshift.
+    """
+    out = np.broadcast_to(-0.5 * q[None, :, None], (len(Phi), len(q), Phi.shape[1])).copy()
+    for i, channels in enumerate(channel_groups):
+        P, wf_g, w_g = Phi[:, :, channels], wf[:, channels], w[:, channels]
+        num = np.einsum("zkm,bm->zbk", P, wf_g, optimize=True)
+        den = np.einsum("zkm,bm->zbk", P * P, w_g, optimize=True)
+        if i == 0 and mode_fluxes is not None and mode_fluxes.shape[2] > 0:
+            V, yf, mode_term = _integrate_modes(P, mode_fluxes[:, channels], wf_g, w_g, mode_widths, scales)
+            num -= np.einsum("zblk,zbl->zbk", V, yf, optimize=True)
+            den -= np.sum(V * V, axis=2)
+            out += mode_term[:, :, None]
+        observed = np.any(w_g > 0, axis=1)
+        out += np.where(observed[None, :, None], _amplitude_term(num, den), 0.0)
+    return out
+
+
+def _integrate_modes(P, L, wf, w, widths, scales):
+    """Integrate the mode amplitudes out (Woodbury).
+
+    Returns ``V`` and ``yf``, whose products correct the numerator and denominator of the
+    brightness, and the part of ``ln L`` that is the same for every template.
+    """
+    sig2 = np.maximum((scales[:, None] * widths[None, :]) ** 2, 1e-30)  # [B, nl]
+    WL = w[None, :, :, None] * L[:, None, :, :]  # [nz, B, M, nl]
+    K = np.einsum("zml,zbmk->zblk", L, WL, optimize=True) + (1.0 / sig2)[None, :, :, None] * np.eye(L.shape[2])
+    chol = np.linalg.cholesky(K)
+    uf = np.einsum("zml,bm->zbl", L, wf, optimize=True)
+    yf = np.linalg.solve(chol, uf[..., None])[..., 0]
+    V = np.linalg.solve(chol, np.einsum("zbml,zkm->zblk", WL, P, optimize=True))  # [nz, B, nl, K]
+    logdet = 2.0 * np.sum(np.log(np.diagonal(chol, axis1=2, axis2=3)), axis=2) + np.sum(np.log(sig2), axis=1)
+    return V, yf, 0.5 * np.sum(yf * yf, axis=2) - 0.5 * logdet
 
 
 def evaluate_log_likelihood(
@@ -193,8 +273,8 @@ def evaluate_log_likelihood(
     ln_members : ndarray of shape ``(n_obj, n_z, n_templates)``, optional
         Returned only when ``return_members=True``.
     """
-    nz, K, _ = Phi.shape
-    B = wf.shape[0]
+    if combine not in ("sum", "best"):
+        raise ValueError(f"Unknown combine={combine!r}; expected 'sum' or 'best'.")
     has_modes = (
         mode_fluxes is not None
         and mode_fluxes.shape[2] > 0
@@ -204,92 +284,18 @@ def evaluate_log_likelihood(
     if has_modes and scales is None:
         raise ValueError("scales must be provided when modes are active.")
 
-    ln_like = np.empty((B, nz), dtype=np.float64)
-    ln_members = np.empty((B, nz, K), dtype=np.float64) if return_members else None
+    ln_like, ln_members = [], []
+    for start in range(0, len(Phi), z_chunk):
+        chunk = slice(start, start + z_chunk)
+        modes = (mode_fluxes[chunk], mode_widths, scales) if has_modes else ()
+        weighted = template_log_likelihood(Phi[chunk], wf, w, q, channel_groups, *modes) + log_weights
+        ln_like.append(logsumexp(weighted, axis=2) if combine == "sum" else weighted.max(axis=2))
+        if return_members:
+            ln_members.append(weighted)
 
-    g0 = channel_groups[0]
-    w0 = w[:, g0]
-    wf0 = wf[:, g0]
-    has_g0 = np.any(w0 > 0, axis=1)
-
-    if has_modes:
-        assert mode_fluxes is not None and mode_widths is not None and scales is not None
-        sig2 = np.maximum((scales[:, None] * mode_widths[None, :]) ** 2, 1e-30)  # [B, nl]
-        inv_sig2 = 1.0 / sig2
-        sum_log_sig2 = np.sum(np.log(sig2), axis=1)  # [B]
-        nl = mode_fluxes.shape[2]
-        eye_nl = np.eye(nl, dtype=np.float64)
-
-    for z0 in range(0, nz, z_chunk):
-        z1 = min(z0 + z_chunk, nz)
-        dz = z1 - z0
-        P0 = Phi[z0:z1][:, :, g0]  # [dz, K, M0]
-
-        if has_modes:
-            assert mode_fluxes is not None
-            L0 = mode_fluxes[z0:z1][:, g0, :]  # [dz, M0, nl]
-            # uf = L^T W f: [dz, B, nl]
-            uf = np.einsum("zml,bm->zbl", L0, wf0, optimize=True)
-            # LWL = L^T W L: [dz, B, nl, nl]
-            WL = w0[None, :, :, None] * L0[:, None, :, :]  # [dz, B, M0, nl]
-            LWL = np.einsum("zml,zbmk->zblk", L0, WL, optimize=True)
-            Km = LWL + inv_sig2[None, :, :, None] * eye_nl[None, None, :, :]
-            Lc = np.linalg.cholesky(Km)  # [dz, B, nl, nl]
-            # Solve Lc @ yf = uf -> [dz, B, nl]
-            yf = np.linalg.solve(Lc, uf[..., None])[..., 0]
-            # U = L^T W P0: [dz, B, nl, K]
-            U = np.einsum("zbml,zkm->zblk", WL, P0, optimize=True)
-            V = np.linalg.solve(Lc, U)  # [dz, B, nl, K]
-
-            num_base = np.einsum("zkm,bm->zbk", P0, wf0, optimize=True)
-            den_base = np.einsum("zkm,bm->zbk", P0 * P0, w0, optimize=True)
-            num = num_base - np.einsum("zblk,zbl->zbk", V, yf, optimize=True)
-            den = np.maximum(den_base - np.sum(V * V, axis=2), 1e-30)
-
-            qz = q[None, :] - np.sum(yf * yf, axis=2)  # [dz, B]
-            diag_Lc = np.diagonal(Lc, axis1=2, axis2=3)
-            logdet = 2.0 * np.sum(np.log(diag_Lc), axis=2) + sum_log_sig2[None, :]  # [dz, B]
-
-            sA = 1.0 / np.sqrt(den)
-            A = np.maximum(num / den, sA)
-            r = np.clip(sA / A, 1e-5, 1.0)
-            term0 = A * num - 0.5 * (A * A) * den + np.log(r)
-            tt = -0.5 * qz[:, :, None] + np.where(has_g0[None, :, None], term0, 0.0) - 0.5 * logdet[:, :, None]
-        else:
-            num = np.einsum("zkm,bm->zbk", P0, wf0, optimize=True)
-            den = np.maximum(np.einsum("zkm,bm->zbk", P0 * P0, w0, optimize=True), 1e-30)
-            sA = 1.0 / np.sqrt(den)
-            A = np.maximum(num / den, sA)
-            r = np.clip(sA / A, 1e-5, 1.0)
-            term0 = A * num - 0.5 * (A * A) * den + np.log(r)
-            tt = -0.5 * q[None, :, None] + np.where(has_g0[None, :, None], term0, 0.0)
-
-        # Secondary channel groups (e.g. optical griz with an independent amplitude)
-        for idx in channel_groups[1:]:
-            wg = w[:, idx]
-            wfg = wf[:, idx]
-            has_g = np.any(wg > 0, axis=1)
-            Pg = Phi[z0:z1][:, :, idx]
-            num_g = np.einsum("zkm,bm->zbk", Pg, wfg, optimize=True)
-            den_g = np.maximum(np.einsum("zkm,bm->zbk", Pg * Pg, wg, optimize=True), 1e-30)
-            sA_g = 1.0 / np.sqrt(den_g)
-            A_g = np.maximum(num_g / den_g, sA_g)
-            r_g = np.clip(sA_g / A_g, 1e-5, 1.0)
-            term_g = A_g * num_g - 0.5 * (A_g * A_g) * den_g + np.log(r_g)
-            tt = tt + np.where(has_g[None, :, None], term_g, 0.0)
-
-        weighted = tt + log_weights[None, None, :]  # [dz, B, K]
-        if return_members and ln_members is not None:
-            ln_members[:, z0:z1, :] = np.transpose(weighted, (1, 0, 2))
-        if combine == "sum":
-            ln_like[:, z0:z1] = logsumexp(weighted, axis=2).T
-        elif combine == "best":
-            ln_like[:, z0:z1] = np.max(weighted, axis=2).T
-        else:
-            raise ValueError(f"Unknown combine={combine!r}; expected 'sum' or 'best'.")
-
-    if return_members and ln_members is not None:
-        return ln_like, ln_members
+    ln_like = np.concatenate(ln_like).T
+    if return_members:
+        return ln_like, np.transpose(np.concatenate(ln_members), (1, 0, 2))
     return ln_like
 
 
